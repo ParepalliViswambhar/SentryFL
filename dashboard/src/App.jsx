@@ -16,7 +16,7 @@ import store from './store';
 import { verifyToken } from './store/slices/authSlice';
 import { setStoreReference } from './api/client';
 import { ColorModeProvider } from './theme/ColorModeContext';
-import { decodeToken } from './utils/tokenUtils';
+import { getEffectiveRole } from './utils/tokenUtils';
 
 // Layout components
 import Layout from './components/Layout';
@@ -91,15 +91,6 @@ function App() {
       </AuthBootstrap>
     </Provider>
   );
-}
-
-function getEffectiveRole(user) {
-  if (user?.role) return user.role;
-  const tok = typeof localStorage !== 'undefined' ? localStorage.getItem('authToken') : null;
-  if (tok && tok.split('.').length === 3) {
-    return decodeToken(tok)?.role || null;
-  }
-  return null;
 }
 
 function RoleHome() {

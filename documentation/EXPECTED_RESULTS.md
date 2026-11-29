@@ -438,7 +438,7 @@ If your results are significantly worse than expected:
 python scripts/download_datasets.py --verify-only
 
 # Check for corrupted files
-python -m sentryfl.data.test_dataset_loader
+pytest tests/sentryfl/data/test_dataset_loader.py -v
 ```
 
 #### 2. Verify Random Seed
@@ -577,7 +577,7 @@ When reporting your reproduction results, please include:
    - Training curves (loss, F1 over rounds)
 
 4. **Reproducibility Report**
-   - Generated via: `scripts/reproduce_experiments.py`
+   - Generated via: `documentation/scripts/reproduce_experiments.py`
    - Includes system info + config + instructions
 
 ---

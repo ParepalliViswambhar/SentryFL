@@ -65,6 +65,18 @@ router.post('/register', validateBody(registerSchema), async (req, res) => {
   try {
     const { username, password, role } = req.body;
 
+    // Never allow unauthenticated callers to self-register an admin account in production.
+    if (
+      role === 'admin' &&
+      process.env.NODE_ENV === 'production' &&
+      process.env.ALLOW_PUBLIC_ADMIN_REGISTRATION !== 'true'
+    ) {
+      return res.status(403).json({
+        error: 'Forbidden',
+        message: 'Public registration is restricted to federated client accounts (role: user)',
+      });
+    }
+
     // Create user
     const user = await userService.createUser(username, password, role);
 

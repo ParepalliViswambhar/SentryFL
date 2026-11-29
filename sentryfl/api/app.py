@@ -1,6 +1,8 @@
 """FastAPI application exposing SentryFL experiment control endpoints."""
 
 import uuid
+import os
+from pathlib import Path
 from typing import Callable, Dict, Optional, Any, Union
 import json
 
@@ -39,6 +41,16 @@ def create_app(
     )
     runners: Dict[str, ExperimentRunner] = {}
     factory = runner_factory or ExperimentRunner
+    state_root = os.environ.get("SENTRYFL_STATE_DIR")
+    if state_root and Path(state_root).exists():
+        for entry_dir in sorted(Path(state_root).iterdir()):
+            if entry_dir.is_dir():
+                restored = ExperimentRunner.restore_from_state(
+                    entry_dir,
+                    trainer_factory=None if runner_factory is None else getattr(factory, "trainer_factory", None),
+                )
+                if restored is not None:
+                    runners[restored.experiment_id] = restored
     remote_clients = RemoteClientRegistry(remote_enrollment_secret)
     router = APIRouter()
 
@@ -59,10 +71,26 @@ def create_app(
         }
 
     @router.delete("/train/{experiment_id}")
-    async def stop_experiment(experiment_id: str):
+    async def stop_experiment(experiment_id: str, request: Request):
         runner = _get_runner(runners, experiment_id)
+        purge = (
+            request.headers.get("x-purge-state", "").lower() == "true"
+            or request.query_params.get("purge", "").lower() == "true"
+        )
+        if purge:
+            runner._purged = True
         await runner.stop()
-        return runner.get_status()
+        status = runner.get_status()
+        if purge:
+            import gc
+            import shutil
+            runners.pop(experiment_id, None)
+            runner._cached_artifact_bytes = None
+            state_dir = runner._get_state_dir()
+            if state_dir is not None and state_dir.exists():
+                shutil.rmtree(state_dir, ignore_errors=True)
+            gc.collect()
+        return status
 
     @router.post("/train/{experiment_id}/pause", response_model=ExperimentStatus)
     async def pause_experiment(experiment_id: str):
@@ -115,9 +143,10 @@ def create_app(
     @router.get("/train/{experiment_id}/model")
     async def download_model(experiment_id: str):
         """Download the current global model for local client inference."""
+        import asyncio
         runner = _get_runner(runners, experiment_id)
         try:
-            artifact = runner.get_model_artifact()
+            artifact = await asyncio.to_thread(runner.get_model_artifact)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return Response(
@@ -149,6 +178,7 @@ def create_app(
         request: RemoteUpdateRequest,
         authorization: Optional[str] = Header(None),
     ):
+        import asyncio
         runner = _get_runner(runners, experiment_id)
         token = authorization.removeprefix("Bearer ").strip() if authorization else ""
         if remote_clients.enabled and not remote_clients.authorize(experiment_id, request.client_id, token):
@@ -157,7 +187,8 @@ def create_app(
             update = decode_update(request.update_base64)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        result = runner.process_client_upload(
+        result = await asyncio.to_thread(
+            runner.process_client_upload,
             client_id=request.client_id,
             parameters=update,
             num_samples=request.num_samples,
@@ -186,6 +217,11 @@ def create_app(
     ):
         """Upload a locally trained client model file or update payload and aggregate weights."""
         runner = _get_runner(runners, experiment_id)
+        if runner.status in ("paused", "stopped", "failed"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Experiment is currently '{runner.status}' and not accepting model updates",
+            )
         cid = request.headers.get("x-client-id") or "client_remote"
         samples = int(request.headers.get("x-num-samples") or 100)
         metrics = {}
@@ -258,7 +294,9 @@ def create_app(
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        result = runner.process_client_upload(
+        import asyncio
+        result = await asyncio.to_thread(
+            runner.process_client_upload,
             client_id=cid,
             parameters=params,
             num_samples=samples,
@@ -284,9 +322,10 @@ def create_app(
 
     @router.post("/train/{experiment_id}/aggregate")
     async def trigger_aggregation(experiment_id: str):
+        import asyncio
         runner = _get_runner(runners, experiment_id)
         if hasattr(runner, "trigger_manual_aggregation"):
-            agg_res = runner.trigger_manual_aggregation()
+            agg_res = await asyncio.to_thread(runner.trigger_manual_aggregation)
             recorded = agg_res.pop("_recorded_event", None)
             if recorded and hasattr(runner, "async_emit_upload_updates"):
                 await runner.async_emit_upload_updates(recorded)
@@ -312,10 +351,12 @@ def create_app(
     @router.post("/train/{experiment_id}/mia/evaluate")
     async def evaluate_mia(experiment_id: str):
         """Run empirical MIA & privacy report evaluation on the current global model."""
+        import asyncio
         runner = _get_runner(runners, experiment_id)
         if not hasattr(runner, "evaluate_mia_report"):
             raise HTTPException(status_code=501, detail="MIA evaluation not supported by runner")
-        return _sanitize_for_json(runner.evaluate_mia_report())
+        report = await asyncio.to_thread(runner.evaluate_mia_report)
+        return _sanitize_for_json(report)
 
     @router.get("/health")
     async def health_check():

@@ -85,7 +85,7 @@ physical multi-machine federated deployment.
   authenticated bearer-token update submission when
   `SENTRYFL_REMOTE_ENROLLMENT_SECRET` is configured. Tokens are process-local,
   bounded, and expire; this is not a production identity provider.
-- `scripts/run_privacy_evaluation.py` produces a versioned report separating
+- `documentation/scripts/run_privacy_evaluation.py` produces a versioned report separating
   DP-FedAvg client/silo/entity privacy from record-level DP-SGD and reports
   empirical MIA evidence separately from formal accounting. Replace its
   synthetic probe with held-out dataset runs for publication evidence.
@@ -132,7 +132,7 @@ evaluation:
 
 **Run the reporting experiments** (E2/E3/E4 need no training):
 ```bash
-python -m scripts.run_v2_experiments --exp all --out results/v2
+python -m documentation.scripts.run_v2_experiments --exp all --out results/v2
 # E4: RDP vs PRV epsilon (PRV ~8-17% tighter)
 # E2: measured upload bytes — FFA-LoRA ~97% smaller than full-head; ADMS ~0% (dense zeroing)
 # E3: DP-noise aggregation error — FFA-LoRA ~1.8x lower than vanilla LoRA
@@ -503,11 +503,13 @@ parameter_efficiency:
 - **[ARCHITECTURE.md](ARCHITECTURE.md)**: System architecture and model design details
 - **[HYPERPARAMETERS.md](HYPERPARAMETERS.md)**: Hyperparameter tuning guidelines and recommendations
 - **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)**: Common errors and solutions
-- **[PAPER_GAP_ANALYSIS.md](PAPER_GAP_ANALYSIS.md)**: PeFAD/proposal implementation status and remaining research work
+- **[documentation/PAPER_GAP_ANALYSIS.md](documentation/PAPER_GAP_ANALYSIS.md)**: PeFAD/proposal implementation status and remaining research work
+- **[documentation/EXPECTED_RESULTS.md](documentation/EXPECTED_RESULTS.md)**: Reference paper benchmark results
+- **[documentation/RESEARCH_VALIDATION.md](documentation/RESEARCH_VALIDATION.md)**: research protocols and evidence rules
+- **[documentation/paper/sentryfl_paper.pdf](documentation/paper/sentryfl_paper.pdf)**: Research paper LaTeX source & compiled PDF
 - **[docs/REPOSITORY_AUDIT.md](docs/REPOSITORY_AUDIT.md)**: repository-specific implementation audit
 - **[docs/PRD.md](docs/PRD.md)**: product requirements and acceptance criteria
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: current and proposed architecture
-- **[docs/RESEARCH_VALIDATION.md](docs/RESEARCH_VALIDATION.md)**: research protocols and evidence rules
 - **[docs/IMPLEMENTATION_ROADMAP.md](docs/IMPLEMENTATION_ROADMAP.md)**: dependency-aware milestones
 - **[docs/TEST_PLAN.md](docs/TEST_PLAN.md)**: automated and manual test strategy
 - **[docs/RISK_REGISTER.md](docs/RISK_REGISTER.md)**: risks and unresolved scope decisions
@@ -527,8 +529,12 @@ SentryFL/
 │   ├── utils/                   # Configuration, logging, checkpointing
 │   ├── trainer.py               # Main training orchestration
 │   └── cli.py                   # Command-line interface
-├── tests/                       # Unit and integration tests
-├── docs/                        # Audit, PRD, architecture, validation, and roadmap
+├── api-server/                  # Node.js + Express API server (co-located Jest tests)
+├── dashboard/                   # React Web Dashboard (co-located Vitest tests)
+├── tests/                       # Consolidated Python & E2E test suites
+├── documentation/               # Research paper, plots, stage reports, and research scripts
+├── docs/                        # Audit, PRD, architecture, and roadmap
+├── scripts/                     # Dataset & setup utility scripts
 ├── config_example.yaml          # Example configuration file
 ├── requirements.txt             # Python dependencies
 ├── README.md                    # This file
@@ -555,15 +561,15 @@ SentryFL/
 Run the complete test suite:
 
 ```bash
-# Run all tests
+# Run all Python tests
 pytest
 
 # Run with coverage report
 pytest --cov=sentryfl --cov-report=html
 
 # Run specific test modules
-pytest sentryfl/data/test_dataset_loader.py -v
-pytest sentryfl/privacy/test_dp_engine.py -v
+pytest tests/sentryfl/data/test_dataset_loader.py -v
+pytest tests/sentryfl/privacy/test_differential_privacy.py -v
 ```
 
 ## 🔬 Research Contributions

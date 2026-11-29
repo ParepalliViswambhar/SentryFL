@@ -81,12 +81,12 @@ const experimentConfigSchema = Joi.object({
 
   // Dataset configuration
   dataset: Joi.string()
-    .valid('kdd99', 'nsl-kdd', 'unsw-nb15', 'cicids2017', 'custom')
+    .valid('kdd99', 'nsl-kdd', 'unsw-nb15', 'cicids2017', 'custom', 'SMD', 'smd', 'NSL-KDD')
     .required()
     .description('Dataset to use for training'),
 
   data_split: Joi.string()
-    .valid('iid', 'non-iid', 'heterogeneous')
+    .valid('iid', 'non-iid', 'non_iid', 'heterogeneous')
     .default('iid')
     .description('Data distribution strategy across clients'),
 
@@ -98,10 +98,14 @@ const experimentConfigSchema = Joi.object({
     .default('synthetic')
     .description('Use synthetic demo data or real downloaded dataset files'),
 
-  max_train_rows: Joi.number().integer().min(100).default(5000),
-  max_test_rows: Joi.number().integer().min(100).default(2000),
+  max_train_rows: Joi.number().integer().min(1000).default(5000),
+  max_test_rows: Joi.number().integer().min(200).default(2000),
   client_data_mode: Joi.string().valid('redundant', 'disjoint').default('redundant'),
   client_overlap_ratio: Joi.number().min(0).max(0.99).default(0.5),
+  aggregation_flow: Joi.string().valid('sequential_fedavg', 'standard_fedavg').default('sequential_fedavg'),
+  enable_quantization: Joi.boolean().default(true),
+  enable_byzantine_robust: Joi.boolean().default(false),
+  enable_knowledge_distillation: Joi.boolean().default(false),
   workflow_mode: Joi.string().valid('sentryfl', 'standard_fedavg').default('sentryfl'),
   federation_mode: Joi.string().valid('simulated', 'remote').default('simulated'),
 

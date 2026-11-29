@@ -195,7 +195,7 @@ For each parameter dimension:
    - Trimmed Mean implementation
    - Outlier detection
 
-3. **sentryfl/federated/test_server.py** (688 lines)
+3. **tests/sentryfl/federated/test_server.py** (688 lines)
    - Comprehensive test suite
    - 16 test cases covering all requirements
    - Integration tests
@@ -260,7 +260,7 @@ python verify_aggregation_server.py
 
 Run unit tests:
 ```bash
-python -m pytest sentryfl/federated/test_server.py -v
+python -m pytest tests/sentryfl/federated/test_server.py -v
 ```
 
 Expected output: **✓✓✓ ALL TESTS PASSED ✓✓✓**

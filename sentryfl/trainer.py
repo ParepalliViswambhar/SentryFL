@@ -1185,11 +1185,12 @@ class MainTrainer:
             model=self.aggregation_server.get_global_model(),
             device=self.device,
         )
+        mia_batch_size = max(32, int(self.training_config.get('batch_size', 32)))
         member_scores = evaluator.compute_anomaly_scores(
-            member_data, batch_size=self.training_config['batch_size']
+            member_data, batch_size=mia_batch_size
         )
         non_member_scores = evaluator.compute_anomaly_scores(
-            non_member_data, batch_size=self.training_config['batch_size']
+            non_member_data, batch_size=mia_batch_size
         )
         scores = np.concatenate([member_scores, non_member_scores])
         labels = np.concatenate([

@@ -26,7 +26,8 @@ const toApiConfig = (config) => ({
   learning_rate: config.training.learning_rate,
   local_epochs: config.training.local_epochs,
   enable_quantization: config.optimization.quantization_enabled,
-  dataset: config.data.dataset === 'NSL-KDD' ? 'nsl-kdd' : 'kdd99',
+  enable_byzantine_robust: config.federated.aggregation === 'trimmed_mean',
+  dataset: config.data.dataset === 'NSL-KDD' ? 'NSL-KDD' : 'SMD',
   data_source: config.data.data_source,
   max_train_rows: config.data.max_train_rows,
   max_test_rows: config.data.max_test_rows,
@@ -35,7 +36,7 @@ const toApiConfig = (config) => ({
   aggregation_flow: config.federated.aggregation_flow,
   workflow_mode: config.workflow_mode,
   federation_mode: config.federated.federation_mode || 'remote',
-  data_split: config.federated.partition_strategy,
+  data_split: config.federated.partition_strategy === 'non_iid' ? 'non-iid' : config.federated.partition_strategy,
   experiment_name: config.experiment.name,
   model_params: {
     backbone: config.model.backbone,
@@ -60,9 +61,91 @@ const NewExperiment = () => {
   const [message, setMessage] = useState('');
   useEffect(() => { apiClient.get('/configs').then(({ data }) => setTemplates(Array.isArray(data) ? data : data.configs || [])).catch(() => {}); }, []);
   const field = (section, name, label, type = 'number') => <TextField label={label} type={type} value={config[section][name]} onChange={(event) => setConfig(update(config, section, name, type === 'number' ? Number(event.target.value) : event.target.value))} slotProps={type === 'number' ? { htmlInput: { min: 0, step: 'any' } } : undefined} fullWidth />;
-  const submit = async (event) => { event.preventDefault(); setMessage(''); if (!config.experiment.name.trim()) { setMessage('Experiment name is required.'); return; } const result = await dispatch(createExperiment(toApiConfig(config))); if (createExperiment.fulfilled.match(result)) { const newId = result.payload.id ?? result.payload.experiment_id; if (newId) navigate(`/experiments/${newId}`); } };
-  const loadTemplate = async (event) => { const selected = templates.find((item) => (item.id || item.name) === event.target.value); if (selected) setConfig(selected.config || selected); setTemplate(event.target.value); };
-  const saveTemplate = async () => { if (!config.experiment.name.trim()) { setMessage('Add an experiment name before saving a template.'); return; } await apiClient.post('/configs', config); setMessage('Configuration template saved.'); };
+  const submit = async (event) => {
+    event.preventDefault();
+    setMessage('');
+    if (!config.experiment.name.trim()) { setMessage('Experiment name is required.'); return; }
+    if (config.data.max_train_rows < 1000) { setMessage('Train sample cap must be at least 1000 rows.'); return; }
+    if (config.data.max_test_rows < 200) { setMessage('Test sample cap must be at least 200 rows.'); return; }
+    const result = await dispatch(createExperiment(toApiConfig(config)));
+    if (createExperiment.fulfilled.match(result)) {
+      const newId = result.payload.id ?? result.payload.experiment_id;
+      if (newId) navigate(`/experiments/${newId}`);
+    }
+  };
+  const loadTemplate = async (event) => {
+    const selected = templates.find((item) => (item.id || item.name) === event.target.value);
+    if (selected) {
+      if (selected.ui_config) {
+        setConfig(selected.ui_config);
+      } else if (selected.config?.ui_config) {
+        setConfig(selected.config.ui_config);
+      } else {
+        setConfig({
+          ...defaultConfig,
+          experiment: { ...defaultConfig.experiment, name: selected.name || '' },
+          data: {
+            ...defaultConfig.data,
+            dataset: /nsl/i.test(selected.dataset || '') ? 'NSL-KDD' : 'SMD',
+            data_source: selected.data_source || defaultConfig.data.data_source,
+            max_train_rows: selected.max_train_rows || defaultConfig.data.max_train_rows,
+            max_test_rows: selected.max_test_rows || defaultConfig.data.max_test_rows,
+          },
+          training: {
+            ...defaultConfig.training,
+            num_rounds: selected.num_rounds || defaultConfig.training.num_rounds,
+            local_epochs: selected.local_epochs || defaultConfig.training.local_epochs,
+            batch_size: selected.batch_size || defaultConfig.training.batch_size,
+            learning_rate: selected.learning_rate || defaultConfig.training.learning_rate,
+          },
+          federated: {
+            ...defaultConfig.federated,
+            num_clients: selected.num_clients || defaultConfig.federated.num_clients,
+            clients_per_round: selected.clients_per_round || defaultConfig.federated.clients_per_round,
+            partition_strategy: selected.data_split || defaultConfig.federated.partition_strategy,
+            federation_mode: selected.federation_mode || defaultConfig.federated.federation_mode,
+          },
+          privacy: {
+            ...defaultConfig.privacy,
+            epsilon: selected.epsilon ?? defaultConfig.privacy.epsilon,
+            delta: selected.delta ?? defaultConfig.privacy.delta,
+          },
+        });
+      }
+    }
+    setTemplate(event.target.value);
+  };
+  const saveTemplate = async () => {
+    if (!config.experiment.name.trim()) { setMessage('Add an experiment name before saving a template.'); return; }
+    try {
+      const apiCfg = toApiConfig(config);
+      const { experiment_name, ...rest } = apiCfg;
+      const { data } = await apiClient.post('/configs', {
+        ...rest,
+        name: config.experiment.name.trim(),
+        ui_config: config,
+        is_public: true,
+      });
+      if (data?.config) {
+        setTemplates((prev) => [data.config, ...prev]);
+        setTemplate(data.config.id);
+      }
+      setMessage('Configuration template saved to PostgreSQL.');
+    } catch (err) {
+      setMessage(err.response?.data?.message || 'Unable to save configuration template.');
+    }
+  };
+  const deleteTemplate = async () => {
+    if (!template) return;
+    try {
+      await apiClient.delete(`/configs/${template}`);
+      setTemplates((prev) => prev.filter((item) => item.id !== template));
+      setTemplate('');
+      setMessage('Saved configuration template removed.');
+    } catch (err) {
+      setMessage(err.response?.data?.message || 'Unable to delete configuration template.');
+    }
+  };
   return (
     <Box>
       <PageHeader
@@ -70,13 +153,20 @@ const NewExperiment = () => {
         subtitle="Declare the dataset, protocol, privacy scope, and resource budget before starting."
         icon={<ScienceIcon />}
       />
-      {(error || message) && <Alert severity={error ? 'error' : 'success'} sx={{ mb: 2 }}>{error ? (typeof error === 'string' ? error : error.message || 'Unable to create experiment.') : message}</Alert>}
+      {(error || message) && <Alert severity={error || message.toLowerCase().includes('must') || message.toLowerCase().includes('unable') ? 'error' : 'success'} sx={{ mb: 2 }}>{error ? (typeof error === 'string' ? error : error.message || 'Unable to create experiment.') : message}</Alert>}
       <Paper component="form" onSubmit={submit} sx={{ p: { xs: 2, md: 3 } }}><Stack spacing={3}>
-        <TextField select label="Load saved configuration" value={template} onChange={loadTemplate} helperText="Optional"><MenuItem value="">Start from defaults</MenuItem>{templates.map((item) => <MenuItem key={item.id || item.name} value={item.id || item.name}>{item.name || item.id}</MenuItem>)}</TextField>
+        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ alignItems: { sm: 'flex-start' } }}>
+          <TextField select fullWidth label="Load saved configuration" value={template} onChange={loadTemplate} helperText="Optional"><MenuItem value="">Start from defaults</MenuItem>{templates.map((item) => <MenuItem key={item.id || item.name} value={item.id || item.name}>{item.name || item.id}</MenuItem>)}</TextField>
+          {template && templates.some((item) => item.id === template) && (
+            <Button type="button" variant="outlined" color="error" onClick={deleteTemplate} sx={{ mt: { sm: 0.5 }, whiteSpace: 'nowrap', flexShrink: 0 }}>
+              Delete template
+            </Button>
+          )}
+        </Stack>
         <Box><Typography variant="h6">Experiment</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}><TextField label="Experiment name" required value={config.experiment.name} onChange={(e) => setConfig(update(config, 'experiment', 'name', e.target.value))} fullWidth />{field('experiment', 'seed', 'Random seed')}</Stack></Box>
         <Box><Typography variant="h6">Workflow comparison</Typography><Divider sx={{ my: 1 }} /><TextField select label="Federation topology" value={config.federated.federation_mode || 'remote'} onChange={(e) => setConfig(update(config, 'federated', 'federation_mode', e.target.value))} helperText="Remote collaborative mode initializes the global model and waits for external clients to download, use/finetune locally, and upload updates." fullWidth sx={{ mb: 2 }}><MenuItem value="remote">Collaborative Remote Clients (Download -&gt; Local Use/Finetune -&gt; Upload &amp; Aggregate)</MenuItem><MenuItem value="simulated">In-Process Benchmark Simulator (Server runs synthetic client rounds)</MenuItem></TextField><TextField select label="Training workflow" value={config.workflow_mode} onChange={(e) => setConfig({ ...config, workflow_mode: e.target.value })} helperText="Run both modes on the same bounded dataset to compare performance and MIA." fullWidth><MenuItem value="sentryfl">SentryFL workflow (privacy + efficiency)</MenuItem><MenuItem value="standard_fedavg">Standard FedAvg baseline (without SentryFL workflow)</MenuItem></TextField><TextField select label="Client update flow" value={config.federated.aggregation_flow} onChange={(e) => setConfig(update(config, 'federated', 'aggregation_flow', e.target.value))} helperText="Sequential mode applies FedAvg after each client upload; the next client downloads the new global weights." fullWidth sx={{ mt: 2 }}><MenuItem value="sequential_fedavg">Sequential client upload + FedAvg</MenuItem><MenuItem value="standard_fedavg">Round-based standard FedAvg</MenuItem></TextField></Box>
-        <Box><Typography variant="h6">Dataset and model</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}><TextField select label="Dataset" value={config.data.dataset} onChange={(e) => setConfig(update(config, 'data', 'dataset', e.target.value))} fullWidth><MenuItem value="SMD">SMD</MenuItem><MenuItem value="NSL-KDD">NSL-KDD</MenuItem></TextField><TextField select label="Data source" value={config.data.data_source} onChange={(e) => setConfig(update(config, 'data', 'data_source', e.target.value))} helperText={config.data.data_source === 'synthetic' ? 'Generated demo data — runs with zero setup' : 'Requires downloaded dataset files'} fullWidth><MenuItem value="synthetic">Demo (synthetic)</MenuItem><MenuItem value="real">Real dataset</MenuItem></TextField>{field('data', 'window_size', 'Window size')}{field('data', 'stride', 'Stride')}</Stack><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} mt={2}><TextField label="Train sample cap" type="number" value={config.data.max_train_rows} onChange={(e) => setConfig(update(config, 'data', 'max_train_rows', Number(e.target.value)))} helperText="Rows loaded per run; capped to keep client simulation light" fullWidth /> <TextField label="Test sample cap" type="number" value={config.data.max_test_rows} onChange={(e) => setConfig(update(config, 'data', 'max_test_rows', Number(e.target.value)))} fullWidth /><TextField label="Backbone" value="gpt2" helperText="Fixed by the research workflow" InputProps={{ readOnly: true }} fullWidth />{field('model', 'hidden_dim', 'Hidden dimension')}{field('model', 'dropout', 'Dropout')}</Stack></Box>
-        <Box><Typography variant="h6">Training and federation</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>{field('training', 'num_rounds', 'Training rounds')}{field('training', 'local_epochs', 'Local epochs')}{field('training', 'batch_size', 'Batch size')}{field('training', 'learning_rate', 'Learning rate')}</Stack><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} mt={2}>{field('federated', 'num_clients', 'Clients')}{field('federated', 'clients_per_round', 'Clients per round')}<Typography variant="body2" color="text.secondary">Bounded simulator: 20–30 clients receive separate dataset shards.</Typography><TextField select label="Client data mode" value={config.federated.client_data_mode} onChange={(e) => setConfig(update(config, 'federated', 'client_data_mode', e.target.value))} helperText="Redundant mode overlaps synthetic windows between clients" fullWidth><MenuItem value="redundant">Redundant synthetic shards</MenuItem><MenuItem value="disjoint">Disjoint shards</MenuItem></TextField>{field('federated', 'client_overlap_ratio', 'Overlap ratio')}<TextField select label="Partition strategy" value={config.federated.partition_strategy} onChange={(e) => setConfig(update(config, 'federated', 'partition_strategy', e.target.value))} fullWidth><MenuItem value="iid">IID</MenuItem><MenuItem value="non_iid">Non-IID</MenuItem></TextField><TextField select label="Aggregation" value={config.federated.aggregation} onChange={(e) => setConfig(update(config, 'federated', 'aggregation', e.target.value))} fullWidth><MenuItem value="fedavg">FedAvg</MenuItem><MenuItem value="trimmed_mean">Trimmed mean</MenuItem></TextField></Stack></Box>
+        <Box><Typography variant="h6">Dataset and model</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}><TextField select label="Dataset" value={config.data.dataset} onChange={(e) => setConfig(update(config, 'data', 'dataset', e.target.value))} fullWidth><MenuItem value="SMD">SMD</MenuItem><MenuItem value="NSL-KDD">NSL-KDD</MenuItem></TextField><TextField select label="Data source" value={config.data.data_source} onChange={(e) => setConfig(update(config, 'data', 'data_source', e.target.value))} helperText={config.data.data_source === 'synthetic' ? 'Generated demo data — runs with zero setup' : 'Requires downloaded dataset files'} fullWidth><MenuItem value="synthetic">Demo (synthetic)</MenuItem><MenuItem value="real">Real dataset</MenuItem></TextField>{field('data', 'window_size', 'Window size')}{field('data', 'stride', 'Stride')}</Stack><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} mt={2}><TextField label="Train sample cap" type="number" value={config.data.max_train_rows} onChange={(e) => setConfig(update(config, 'data', 'max_train_rows', Number(e.target.value)))} slotProps={{ htmlInput: { min: 1000 } }} helperText="Minimum 1000 rows; capped to keep client simulation light" fullWidth /> <TextField label="Test sample cap" type="number" value={config.data.max_test_rows} onChange={(e) => setConfig(update(config, 'data', 'max_test_rows', Number(e.target.value)))} slotProps={{ htmlInput: { min: 200 } }} helperText="Minimum 200 rows" fullWidth /><TextField label="Backbone" value="gpt2" helperText="Fixed by the research workflow" InputProps={{ readOnly: true }} fullWidth />{field('model', 'hidden_dim', 'Hidden dimension')}{field('model', 'dropout', 'Dropout')}</Stack></Box>
+        <Box><Typography variant="h6">Training and federation</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>{field('training', 'num_rounds', 'Training rounds')}{field('training', 'local_epochs', 'Local epochs')}{field('training', 'batch_size', 'Batch size')}{field('training', 'learning_rate', 'Learning rate')}</Stack><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} mt={2}>{field('federated', 'num_clients', 'Clients')}{field('federated', 'clients_per_round', 'Clients per round')}<Typography variant="body2" color="text.secondary">Bounded simulator: 20–30 clients receive separate dataset shards.</Typography><TextField select label="Client data mode" value={config.federated.client_data_mode} onChange={(e) => setConfig(update(config, 'federated', 'client_data_mode', e.target.value))} helperText="Redundant mode overlaps synthetic windows between clients" fullWidth><MenuItem value="redundant">Redundant synthetic shards</MenuItem><MenuItem value="disjoint">Disjoint shards</MenuItem></TextField>{field('federated', 'client_overlap_ratio', 'Overlap ratio')}<TextField select label="Partition strategy" value={config.federated.partition_strategy === 'non_iid' ? 'non-iid' : config.federated.partition_strategy} onChange={(e) => setConfig(update(config, 'federated', 'partition_strategy', e.target.value))} fullWidth><MenuItem value="iid">IID</MenuItem><MenuItem value="non-iid">Non-IID</MenuItem></TextField><TextField select label="Aggregation" value={config.federated.aggregation} onChange={(e) => setConfig(update(config, 'federated', 'aggregation', e.target.value))} fullWidth><MenuItem value="fedavg">FedAvg</MenuItem><MenuItem value="trimmed_mean">Trimmed mean</MenuItem></TextField></Stack></Box>
         <Box><Typography variant="h6">Privacy and efficiency</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ alignItems: 'center' }}><FormControlLabel control={<Switch checked={config.privacy.enabled} onChange={(e) => setConfig(update(config, 'privacy', 'enabled', e.target.checked))} />} label="Differential privacy" /><FormControlLabel control={<Switch checked={config.optimization?.quantization_enabled ?? true} onChange={(e) => setConfig(update(config, 'optimization', 'quantization_enabled', e.target.checked))} />} label="INT8 QAT" />{field('privacy', 'epsilon', 'Epsilon')}{field('privacy', 'delta', 'Delta')}{field('parameter_efficiency', 'selection_ratio', 'ADMS selection ratio')}</Stack></Box>
         <Stack direction="row" sx={{ justifyContent: 'space-between' }}><Button type="button" onClick={saveTemplate}>Save template</Button><Button type="submit" variant="contained" disabled={status === 'loading'}>{status === 'loading' ? 'Starting...' : 'Start experiment'}</Button></Stack>
       </Stack></Paper>

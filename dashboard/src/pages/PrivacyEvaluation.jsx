@@ -75,9 +75,11 @@ const PrivacyEvaluation = () => {
   const handleSendMiaReport = async (requestId) => {
     setDispatchState({ loadingId: requestId, message: '', severity: 'info' });
     try {
-      const { data } = await apiClient.post(`/mia-reports/${requestId}/send`, {
-        admin_note: adminNotes[requestId] || '',
-      });
+      const { data } = await apiClient.post(
+        `/mia-reports/${requestId}/send`,
+        { admin_note: adminNotes[requestId] || '' },
+        { timeout: 180000 }
+      );
       const miaRate = data?.request?.mia_report?.mia?.mia_success_rate;
       setDispatchState({
         loadingId: null,

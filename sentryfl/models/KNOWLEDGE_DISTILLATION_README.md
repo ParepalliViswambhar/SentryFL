@@ -325,10 +325,10 @@ Comprehensive unit tests cover all functionality:
 
 ```bash
 # Run all tests
-pytest sentryfl/models/test_knowledge_distillation.py -v
+pytest tests/sentryfl/models/test_knowledge_distillation.py -v
 
 # Run specific test class
-pytest sentryfl/models/test_knowledge_distillation.py::TestKnowledgeDistillationModule -v
+pytest tests/sentryfl/models/test_knowledge_distillation.py::TestKnowledgeDistillationModule -v
 
 # Run verification script
 python verify_knowledge_distillation.py

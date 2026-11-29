@@ -52,6 +52,8 @@ import {
   Legend,
 } from 'chart.js';
 import { fetchExperiments, selectAllExperiments, selectExperimentsStatus, selectExperimentsError } from '../store/slices/experimentsSlice';
+import { normalizeMetricsEnvelope } from '../store/slices/metricsSlice';
+import apiClient from '../api/client';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { buildBaseChartOptions, mergeChartOptions, seriesColor, withAlpha } from '../utils/chartTheme';
 import { PageHeader, Panel } from '../components/ui';
@@ -68,6 +70,10 @@ ChartJS.register(
   Legend
 );
 
+const getExperimentName = (exp) => exp?.name || exp?.experiment_name || exp?.id || 'Unnamed Experiment';
+
+const toFiniteNumber = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
 const Comparison = () => {
   const dispatch = useDispatch();
   const experiments = useSelector(selectAllExperiments);
@@ -76,15 +82,104 @@ const Comparison = () => {
   const theme = useTheme();
 
   const [selectedIds, setSelectedIds] = useState([]);
+  const [fetchedDetails, setFetchedDetails] = useState({});
 
   useEffect(() => {
     dispatch(fetchExperiments());
   }, [dispatch]);
 
-  // Get selected experiments
+  useEffect(() => {
+    const missing = selectedIds
+      .map((id) => experiments.find((e) => e.id === id))
+      .filter((exp) => {
+        if (!exp) return false;
+        const hasEmbedded = exp.metrics && Array.isArray(exp.trainingHistory) && exp.trainingHistory.length > 0;
+        if (hasEmbedded) return false;
+        const expRound = exp.currentRound ?? 0;
+        const existing = fetchedDetails[exp.id];
+        return !existing || existing.round !== expRound;
+      });
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      const entries = await Promise.all(
+        missing.map(async (exp) => {
+          const id = exp.id;
+          const expRound = exp.currentRound ?? 0;
+          const [metricsRes, reportRes] = await Promise.allSettled([
+            apiClient.get(`/experiments/${id}/metrics`, { skipErrorToast: true }),
+            apiClient.get(`/experiments/${id}/report/data`, { skipErrorToast: true }),
+          ]);
+          const envelope = metricsRes.status === 'fulfilled'
+            ? normalizeMetricsEnvelope(metricsRes.value?.data)
+            : { training: [], privacy: [], communication: [] };
+          const report = reportRes.status === 'fulfilled'
+            ? (reportRes.value?.data?.report || reportRes.value?.data || {})
+            : {};
+          const utility = report?.utility || report?.metrics || report || {};
+          const trainingHistory = envelope.training.map((t) => ({
+            round: t.round,
+            loss: t.loss ?? 0,
+            accuracy: t.accuracy ?? t.global_accuracy ?? 0,
+          }));
+          const lastTrain = envelope.training[envelope.training.length - 1] || {};
+          const totalBytes = envelope.communication.reduce(
+            (acc, c) => acc + (Number(c.bytesSent ?? c.round_upload_bytes ?? 0) + Number(c.bytesReceived ?? 0)),
+            0
+          );
+          const commMb = totalBytes > 0
+            ? totalBytes / (1024 * 1024)
+            : toFiniteNumber(lastTrain.communication_cost_mb ?? utility.communication_cost_mb ?? report?.communication?.total_mb);
+
+          return [id, {
+            round: expRound,
+            trainingHistory,
+            metrics: {
+              accuracy: toFiniteNumber(lastTrain.accuracy ?? utility.accuracy ?? utility.final_accuracy ?? utility.global_accuracy),
+              f1Score: toFiniteNumber(lastTrain.f1 ?? lastTrain.f1_score ?? utility.f1 ?? utility.f1_score),
+              precision: toFiniteNumber(lastTrain.precision ?? utility.precision),
+              recall: toFiniteNumber(lastTrain.recall ?? utility.recall),
+              communicationCost: commMb,
+              inferenceLatency: toFiniteNumber(lastTrain.inference_latency_ms ?? utility.inference_latency_ms ?? report?.performance?.inference_latency_ms),
+              confusionMatrix: utility.confusion_matrix || utility.confusionMatrix || null,
+            },
+          }];
+        })
+      );
+      if (!cancelled) {
+        setFetchedDetails((prev) => {
+          const next = { ...prev };
+          entries.forEach(([id, detail]) => {
+            next[id] = detail;
+          });
+          return next;
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedIds, experiments, fetchedDetails]);
+
+  // Get selected experiments enriched with fetched backend metrics
   const selectedExperiments = useMemo(() => {
-    return experiments.filter(exp => selectedIds.includes(exp.id));
-  }, [experiments, selectedIds]);
+    return experiments
+      .filter((exp) => selectedIds.includes(exp.id))
+      .map((exp) => {
+        const extra = fetchedDetails[exp.id];
+        if (!extra) {
+          return { ...exp, name: getExperimentName(exp) };
+        }
+        return {
+          ...exp,
+          name: getExperimentName(exp),
+          metrics: { ...extra.metrics, ...(exp.metrics || {}) },
+          trainingHistory: exp.trainingHistory?.length ? exp.trainingHistory : extra.trainingHistory,
+        };
+      });
+  }, [experiments, selectedIds, fetchedDetails]);
 
   // Toggle experiment selection
   const handleToggle = (id) => {
@@ -465,7 +560,7 @@ Legend: *** = 99% confidence, ** = 95% confidence, * = 90% confidence
                   }
                   label={
                     <Box>
-                      <Typography variant="body2">{exp.name}</Typography>
+                      <Typography variant="body2">{getExperimentName(exp)}</Typography>
                       <Chip
                         label={exp.status}
                         size="small"

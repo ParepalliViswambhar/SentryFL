@@ -6,6 +6,9 @@ services:
     environment:
       PYTHONUNBUFFERED: '1'
       REDIS_URL: redis://redis:6379/0
+      SENTRYFL_STATE_DIR: /app/.runtime_state
+    volumes:
+      - ./.runtime_state:/app/.runtime_state
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:5000/health', timeout=3)"]
       interval: 30s

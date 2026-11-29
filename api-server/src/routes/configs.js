@@ -14,8 +14,15 @@ const {
   configIdSchema,
   configQuerySchema,
 } = require('../schemas/configs');
+const {
+  saveConfigTemplate,
+  listConfigTemplates,
+  getConfigTemplate,
+  deleteConfigTemplate,
+} = require('../services/configService');
 
 const router = express.Router();
+const isTestEnv = () => process.env.NODE_ENV === 'test';
 
 // Initialize in-memory storage for configurations
 // Using node-cache with no TTL (persistent during server lifetime)
@@ -89,24 +96,26 @@ router.get(
   asyncHandler(async (req, res) => {
     const { is_public, tags, limit, offset } = req.query;
 
-    // Get all configurations from storage
-    const allKeys = configStorage.keys();
-    let configs = allKeys.map((key) => configStorage.get(key)).filter(Boolean);
+    let configs;
+    if (!isTestEnv()) {
+      configs = await listConfigTemplates({ isPublic: is_public, tags });
+    } else {
+      const allKeys = configStorage.keys();
+      configs = allKeys.map((key) => configStorage.get(key)).filter(Boolean);
 
-    // Apply filters
-    if (is_public !== undefined) {
-      configs = configs.filter((config) => config.is_public === is_public);
+      if (is_public !== undefined) {
+        configs = configs.filter((config) => config.is_public === is_public);
+      }
+
+      if (tags) {
+        const tagArray = tags.split(',').map((t) => t.trim());
+        configs = configs.filter((config) =>
+          tagArray.some((tag) => config.tags && config.tags.includes(tag))
+        );
+      }
+
+      configs.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
     }
-
-    if (tags) {
-      const tagArray = tags.split(',').map((t) => t.trim());
-      configs = configs.filter((config) =>
-        tagArray.some((tag) => config.tags && config.tags.includes(tag))
-      );
-    }
-
-    // Sort by creation time (newest first)
-    configs.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
     // Apply pagination
     const total = configs.length;
@@ -145,7 +154,10 @@ router.post(
       updated_at: new Date().toISOString(),
     };
 
-    // Save to storage
+    // Save to storage (PostgreSQL in runtime, NodeCache in tests)
+    if (!isTestEnv()) {
+      await saveConfigTemplate(configData);
+    }
     configStorage.set(configId, configData);
 
     // Return 201 Created with configuration details
@@ -169,7 +181,11 @@ router.get(
     const { id } = req.params;
 
     // Retrieve from storage
-    const config = configStorage.get(id);
+    let config = configStorage.get(id);
+    if (!config && !isTestEnv()) {
+      config = await getConfigTemplate(id);
+      if (config) configStorage.set(id, config);
+    }
 
     if (!config) {
       throw new AppError('Configuration not found', 404, { config_id: id });
@@ -196,7 +212,10 @@ router.put(
     const updates = req.body;
 
     // Retrieve existing configuration
-    const existingConfig = configStorage.get(id);
+    let existingConfig = configStorage.get(id);
+    if (!existingConfig && !isTestEnv()) {
+      existingConfig = await getConfigTemplate(id);
+    }
 
     if (!existingConfig) {
       throw new AppError('Configuration not found', 404, { config_id: id });
@@ -232,6 +251,9 @@ router.put(
     }
 
     // Save updated configuration
+    if (!isTestEnv()) {
+      await saveConfigTemplate(updatedConfig);
+    }
     configStorage.set(id, updatedConfig);
 
     return res.status(200).json({
@@ -253,13 +275,19 @@ router.delete(
     const { id } = req.params;
 
     // Check if configuration exists
-    const config = configStorage.get(id);
+    let config = configStorage.get(id);
+    if (!config && !isTestEnv()) {
+      config = await getConfigTemplate(id);
+    }
 
     if (!config) {
       throw new AppError('Configuration not found', 404, { config_id: id });
     }
 
     // Delete from storage
+    if (!isTestEnv()) {
+      await deleteConfigTemplate(id);
+    }
     configStorage.del(id);
 
     return res.status(200).json({

@@ -11,16 +11,16 @@ It automates the complete workflow:
 
 Usage:
     # Run all experiments
-    python scripts/reproduce_experiments.py --all
+    python documentation/scripts/reproduce_experiments.py --all
     
     # Run specific experiment
-    python scripts/reproduce_experiments.py --experiment smd_baseline
+    python documentation/scripts/reproduce_experiments.py --experiment smd_baseline
     
     # Run with specific seed
-    python scripts/reproduce_experiments.py --all --seed 42
+    python documentation/scripts/reproduce_experiments.py --all --seed 42
     
     # Quick test (reduced epochs)
-    python scripts/reproduce_experiments.py --all --quick
+    python documentation/scripts/reproduce_experiments.py --all --quick
 """
 
 import argparse
@@ -33,8 +33,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional
 
-# Add parent directory to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Add repository root directory to path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sentryfl.utils.reproducibility import ReproducibilityManager
 
@@ -496,9 +496,8 @@ class ExperimentRunner:
         logger.info("1. Review experiment configurations in ./experiments/")
         logger.info("2. Run each experiment using the CLI:")
         logger.info("   python -m sentryfl.cli train --config <config_path>")
-        logger.info("3. Compare results using:")
-        logger.info("   python scripts/compare_experiments.py")
-        logger.info("4. Expected results are documented in EXPECTED_RESULTS.md")
+        logger.info("3. Review results and compare with benchmarks:")
+        logger.info("   documentation/EXPECTED_RESULTS.md")
         logger.info("=" * 80)
 
 
@@ -509,16 +508,16 @@ def main():
         epilog="""
 Examples:
   # Run all experiments
-  python scripts/reproduce_experiments.py --all
+  python documentation/scripts/reproduce_experiments.py --all
   
   # Run specific experiment
-  python scripts/reproduce_experiments.py --experiment smd_baseline
+  python documentation/scripts/reproduce_experiments.py --experiment smd_baseline
   
   # Quick test with reduced epochs
-  python scripts/reproduce_experiments.py --all --quick
+  python documentation/scripts/reproduce_experiments.py --all --quick
   
   # Use custom seed
-  python scripts/reproduce_experiments.py --all --seed 123
+  python documentation/scripts/reproduce_experiments.py --all --seed 123
 
 Available experiments:
   - smd_baseline: SMD without DP or ADMS (upper bound)

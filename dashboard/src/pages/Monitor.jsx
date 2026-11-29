@@ -39,7 +39,7 @@ const Monitor = () => {
 
   useEffect(() => {
     if (selected?.id) dispatch(fetchAllMetrics(selected.id));
-  }, [dispatch, selected?.id]);
+  }, [dispatch, selected?.id, selected?.currentRound]);
 
   const latestCommunication = communication[communication.length - 1];
   const { current, total } = roundsOf(selected || {});
@@ -88,6 +88,10 @@ const Monitor = () => {
         icon={<MonitorHeartIcon />}
         actions={selected && <StatusChip status={selected.status} />}
       />
+
+      <Alert severity="info" sx={{ mb: 3 }}>
+        <strong>Remote Client Boundary:</strong> Client datasets and in-progress local finetuning execute strictly on external client servers and <strong>cannot be observed or monitored by Admin during training</strong>. This monitor displays global state, round aggregations, DP budgets, and client weight uploads once submitted.
+      </Alert>
 
       {experiments.length === 0 ? (
         <Alert severity="info">No experiments are available to monitor yet.</Alert>

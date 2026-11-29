@@ -16,10 +16,10 @@ Every efficiency number comes from a measurement (serialized bytes), and every
 privacy number from the PRV accountant. Results are printed and saved to JSON.
 
 Usage:
-    python -m scripts.run_v2_experiments --exp E4
-    python -m scripts.run_v2_experiments --exp E2 --model distilbert-base-uncased
-    python -m scripts.run_v2_experiments --exp E3
-    python -m scripts.run_v2_experiments --exp all --out results/v2
+    python -m documentation.scripts.run_v2_experiments --exp E4
+    python -m documentation.scripts.run_v2_experiments --exp E2 --model distilbert-base-uncased
+    python -m documentation.scripts.run_v2_experiments --exp E3
+    python -m documentation.scripts.run_v2_experiments --exp all --out results/v2
 """
 
 import argparse
@@ -30,8 +30,8 @@ from pathlib import Path
 
 import torch
 
-# Support both ``python -m scripts.run_v2_experiments`` and direct execution.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# Support both ``python -m documentation.scripts.run_v2_experiments`` and direct execution.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 # Deterministic, offline-friendly defaults.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -223,7 +223,7 @@ def main():
                 limitations.append("This result is not a completed measured benchmark.")
             wrap_result(
                 result,
-                protocol={"runner": "scripts.run_v2_experiments", "experiment": experiment},
+                protocol={"runner": "documentation.scripts.run_v2_experiments", "experiment": experiment},
                 limitations=limitations,
             ).write(out_dir / f"{experiment.lower()}_report.json")
         print(f"\nSaved results to {out_path}")

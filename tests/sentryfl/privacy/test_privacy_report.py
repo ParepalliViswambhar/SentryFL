@@ -1,4 +1,4 @@
-from scripts.run_privacy_evaluation import build_report
+from documentation.scripts.run_privacy_evaluation import build_report
 
 
 def test_privacy_report_keeps_dp_units_separate():

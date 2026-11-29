@@ -23,6 +23,18 @@ from .schemas import ExperimentConfig, ExperimentStatus
 
 logger = logging.getLogger(__name__)
 
+
+def _to_json_safe(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {str(k): _to_json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple, set)):
+        return [_to_json_safe(v) for v in val]
+    if hasattr(val, "item") and callable(getattr(val, "item")):
+        return val.item()
+    if isinstance(val, (int, float, str, bool)) or val is None:
+        return val
+    return str(val)
+
 # How often a running experiment emits a liveness heartbeat. This is what keeps
 # the dashboard visibly "alive" during the (potentially slow) setup phase and
 # between rounds, so a run never looks dead while it is actually working.
@@ -56,13 +68,113 @@ class ExperimentRunner:
         self._task: Optional[asyncio.Task] = None
         self._lock = threading.Lock()
         self._setup_lock = threading.Lock()
+        self._persist_lock = threading.Lock()
+        self._purged: bool = False
         self._client_ledger: Dict[str, Dict[str, Any]] = {}
+        self._restored_weights_path: Optional[Path] = None
+        self._restored_weights_loaded: bool = False
+        self._restored_participating_clients: List[str] = []
+        self._restored_privacy_budget: Optional[Dict[str, Any]] = None
         # Liveness heartbeat: a daemon thread emits a periodic `heartbeat` event
         # while the run is active so the dashboard can prove work is happening
         # even before the first round lands. Overridable per-instance for tests.
         self.heartbeat_interval = HEARTBEAT_INTERVAL_SECONDS
         self._heartbeat_stop: Optional[threading.Event] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
+
+    def _get_state_dir(self) -> Optional[Path]:
+        root = os.environ.get("SENTRYFL_STATE_DIR")
+        if not root:
+            return None
+        return Path(root) / self.experiment_id
+
+    def persist_state(self, save_weights: bool = True) -> None:
+        if getattr(self, "_purged", False):
+            return
+        state_dir = self._get_state_dir()
+        if state_dir is None:
+            return
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            server = getattr(self.trainer, "aggregation_server", None) if self.trainer else None
+            with self._lock:
+                participating = (
+                    sorted(server.participating_clients)
+                    if server and hasattr(server, "participating_clients")
+                    else sorted(self._client_ledger.keys()) or list(self._restored_participating_clients)
+                )
+                priv_budget = (
+                    server.privacy_budget.state_dict()
+                    if server and getattr(server, "privacy_budget", None) is not None
+                    else self._restored_privacy_budget
+                )
+                payload = {
+                    "experiment_id": self.experiment_id,
+                    "config": self.config.model_dump(mode="json") if hasattr(self.config, "model_dump") else {},
+                    "status": self.status,
+                    "current_round": self.current_round,
+                    "start_time": self.start_time,
+                    "end_time": self.end_time,
+                    "error": self.error,
+                    "metrics_history": _to_json_safe(self.metrics_history),
+                    "client_ledger": _to_json_safe(self._client_ledger),
+                    "participating_clients": participating,
+                    "privacy_budget": _to_json_safe(priv_budget),
+                }
+            persist_lock = getattr(self, "_persist_lock", None)
+            if persist_lock is None:
+                persist_lock = threading.Lock()
+                self._persist_lock = persist_lock
+            with persist_lock:
+                state_tmp = state_dir / "state.json.tmp"
+                state_tmp.write_text(json.dumps(payload), encoding="utf-8")
+                state_tmp.replace(state_dir / "state.json")
+
+                if save_weights and server is not None:
+                    model = server.get_global_model()
+                    weights_payload = {
+                        "experiment_id": self.experiment_id,
+                        "round": self.current_round,
+                        "state_dict": {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()},
+                    }
+                    weights_tmp = state_dir / "global_model.pt.tmp"
+                    torch.save(weights_payload, weights_tmp)
+                    weights_tmp.replace(state_dir / "global_model.pt")
+        except Exception as exc:
+            logger.warning("Failed to persist runner state for %s: %s", self.experiment_id, exc)
+
+    @classmethod
+    def restore_from_state(
+        cls, state_dir: Path, trainer_factory: Optional[Callable[..., MainTrainer]] = None
+    ) -> Optional["ExperimentRunner"]:
+        state_file = state_dir / "state.json"
+        if not state_file.exists():
+            return None
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            cfg = ExperimentConfig(**(data.get("config") or {}))
+            runner = cls(data["experiment_id"], cfg, trainer_factory=trainer_factory)
+            restored_status = data.get("status", "pending")
+            if getattr(cfg, "federation_mode", "simulated") == "simulated" and restored_status in ("pending", "running", "paused"):
+                restored_status = "stopped"
+            elif getattr(cfg, "federation_mode", "simulated") == "remote" and restored_status == "pending":
+                restored_status = "running"
+            runner.status = restored_status
+            runner.current_round = int(data.get("current_round") or 0)
+            runner.start_time = data.get("start_time")
+            runner.end_time = data.get("end_time")
+            runner.error = data.get("error")
+            runner.metrics_history = data.get("metrics_history") or []
+            runner._client_ledger = data.get("client_ledger") or {}
+            runner._restored_participating_clients = data.get("participating_clients") or []
+            runner._restored_privacy_budget = data.get("privacy_budget")
+            weights_file = state_dir / "global_model.pt"
+            if weights_file.exists():
+                runner._restored_weights_path = weights_file
+            return runner
+        except Exception as exc:
+            logger.warning("Could not restore runner from %s: %s", state_dir, exc)
+            return None
 
     async def start(self) -> None:
         self._task = asyncio.create_task(asyncio.to_thread(self._run))
@@ -74,6 +186,7 @@ class ExperimentRunner:
         # dashboard leaves the "queued" state and shows an initializing run the
         # moment training spins up, not only after the first round lands.
         self._set_status("running", "Setting up model & data", previous="pending")
+        self.persist_state(save_weights=False)
         # Begin liveness heartbeats now so the setup phase (model + data load,
         # which can take a while) is visibly alive rather than looking dead.
         self._start_heartbeat()
@@ -101,20 +214,26 @@ class ExperimentRunner:
                     "Global model initialized — ready for remote clients",
                     previous="running",
                 )
-            else:
+                self.persist_state(save_weights=True)
+            elif not self.stop_event.is_set():
                 trainer.train()
                 if self.stop_event.is_set():
                     self._set_status("stopped", "Experiment stopped", previous="running")
                 else:
                     self._set_status("completed", "Training complete", previous="running")
+                self.persist_state(save_weights=True)
+            else:
+                self._set_status("stopped", "Experiment stopped", previous="running")
         except Exception as exc:
             self.error = str(exc)
             self._set_status("failed", str(exc), previous="running")
             self._emit("error", {"message": str(exc), "round": self.current_round})
+            self.persist_state(save_weights=False)
         finally:
             self._stop_heartbeat()
             if getattr(self.config, "federation_mode", "simulated") != "remote":
                 self.end_time = time.time()
+                self.persist_state(save_weights=False)
 
     def _on_round_metrics(self, round_number: int, metrics: Dict[str, Any]) -> None:
         # Block here while paused so training halts at a round boundary without
@@ -144,6 +263,7 @@ class ExperimentRunner:
                 "metrics": snapshot,
             }
             self.metrics_history.append(entry)
+        self.persist_state(save_weights=True)
         if self.config.callback_url:
             asyncio.run(self._push_metrics(entry))
             self._emit_privacy(snapshot, round_number)
@@ -320,6 +440,7 @@ class ExperimentRunner:
         if getattr(self.config, "federation_mode", "simulated") == "remote" and self.status in {"pending", "running", "paused"}:
             self.status = "stopped"
             self.end_time = time.time()
+        self.persist_state(save_weights=False)
         if self._task and self.status in {"pending", "running", "paused"}:
             await asyncio.sleep(0)
 
@@ -329,12 +450,14 @@ class ExperimentRunner:
             self.pause_event.clear()
             if getattr(self.config, "federation_mode", "simulated") == "remote":
                 self.status = "paused"
+                self.persist_state(save_weights=False)
         await asyncio.sleep(0)
 
     async def resume(self) -> None:
         """Resume a paused experiment."""
         if self.status == "paused":
             self.status = "running"
+            self.persist_state(save_weights=False)
         self.pause_event.set()
         await asyncio.sleep(0)
 
@@ -443,21 +566,98 @@ class ExperimentRunner:
 
     def _ensure_trainer(self) -> MainTrainer:
         with self._setup_lock:
+            restored_ckpt = None
             if self.trainer is None:
-                trainer = self.trainer_factory(
-                    self.config,
-                    on_round_metrics=self._on_round_metrics,
-                    stop_event=self.stop_event,
-                )
+                kwargs: Dict[str, Any] = {
+                    "on_round_metrics": self._on_round_metrics,
+                    "stop_event": self.stop_event,
+                }
+                if (
+                    self._restored_weights_path
+                    and not self._restored_weights_loaded
+                    and self._restored_weights_path.exists()
+                    and self.trainer_factory is build_trainer
+                ):
+                    import re
+                    restored_ckpt = torch.load(
+                        self._restored_weights_path, map_location="cpu", weights_only=False
+                    )
+                    sd = restored_ckpt.get("state_dict", restored_ckpt)
+                    layer_idxs = [
+                        int(m.group(1))
+                        for k in sd.keys()
+                        if (m := re.search(r"transformer\.h\.(\d+)\.", k))
+                    ]
+                    wte = sd.get("backbone.transformer.wte.weight")
+                    if wte is None:
+                        wte = sd.get("transformer.wte.weight")
+                    wpe = sd.get("backbone.transformer.wpe.weight")
+                    if wpe is None:
+                        wpe = sd.get("transformer.wpe.weight")
+                    kwargs["init_from_pretrained"] = False
+                    if layer_idxs:
+                        kwargs["num_layers"] = max(layer_idxs) + 1
+                    if wte is not None:
+                        kwargs["vocab_size"] = int(wte.shape[0])
+                    if wpe is not None:
+                        kwargs["max_positions"] = int(wpe.shape[0])
+
+                trainer = self.trainer_factory(self.config, **kwargs)
+                if (
+                    restored_ckpt is not None
+                    and getattr(trainer, "optimization_config", {}).get("quantization_enabled", False)
+                    and not getattr(trainer, "quantization_aware_training", False)
+                ):
+                    from sentryfl.optimization.quantization_engine import QuantizationEngine
+                    trainer.model = QuantizationEngine(trainer.model, device=trainer.device).prepare_model_for_qat()
+                    trainer.quantization_aware_training = True
+
                 self.trainer = trainer
                 if not hasattr(trainer, "aggregation_server") or trainer.aggregation_server is None:
                     trainer._initialize_server()
             elif getattr(self.trainer, "aggregation_server", None) is None and hasattr(self.trainer, "_initialize_server"):
                 self.trainer._initialize_server()
+
+            if (
+                not self._restored_weights_loaded
+                and self._restored_weights_path
+                and self._restored_weights_path.exists()
+            ):
+                server = getattr(self.trainer, "aggregation_server", None)
+                if server is not None:
+                    ckpt = restored_ckpt if restored_ckpt is not None else torch.load(
+                        self._restored_weights_path, map_location="cpu", weights_only=False
+                    )
+                    sd = ckpt.get("state_dict", ckpt)
+                    server.get_global_model().load_state_dict(sd, strict=False)
+                    server.current_round = self.current_round
+                    if self._restored_participating_clients:
+                        server.participating_clients = set(self._restored_participating_clients)
+                    if self._restored_privacy_budget is not None:
+                        try:
+                            from sentryfl.privacy.dp_fedavg import PRVBudget
+                            restored_budget = PRVBudget.from_state_dict(self._restored_privacy_budget)
+                            server.privacy_budget = restored_budget
+                            self.trainer.privacy_budget = restored_budget
+                        except Exception:
+                            pass
+                    self._restored_weights_loaded = True
+
             return self.trainer
 
     def get_model_artifact(self) -> bytes:
         """Serialize the latest global model for a client download."""
+        if self.trainer is None and self._setup_lock.locked():
+            raise RuntimeError("The global model is still initializing — please retry in a moment")
+
+        state_dir = self._get_state_dir()
+        model_path = (state_dir / "global_model.pt") if state_dir is not None else None
+        if model_path is not None and model_path.exists() and (
+            getattr(self, "_cached_artifact_round", None) == self.current_round
+            or (self.trainer is None and self._restored_weights_path == model_path)
+        ):
+            return model_path.read_bytes()
+
         try:
             self._ensure_trainer()
         except Exception as exc:
@@ -469,6 +669,8 @@ class ExperimentRunner:
         with self._lock:
             if getattr(self, "_cached_artifact_round", None) == self.current_round and getattr(self, "_cached_artifact_bytes", None):
                 return self._cached_artifact_bytes
+            if model_path is not None and model_path.exists() and getattr(self, "_cached_artifact_round", None) == self.current_round:
+                return model_path.read_bytes()
 
             server = getattr(self.trainer, "aggregation_server", None) if self.trainer else None
             if server is None:
@@ -482,9 +684,27 @@ class ExperimentRunner:
             }
             buffer = io.BytesIO()
             torch.save(payload, buffer)
-            self._cached_artifact_bytes = buffer.getvalue()
+            artifact_bytes = buffer.getvalue()
             self._cached_artifact_round = self.current_round
-            return self._cached_artifact_bytes
+            # Keep bytes in RAM only when no disk state directory is configured (e.g. unit tests)
+            self._cached_artifact_bytes = artifact_bytes if state_dir is None else None
+
+        if state_dir is not None and model_path is not None:
+            persist_lock = getattr(self, "_persist_lock", None)
+            if persist_lock is None:
+                persist_lock = threading.Lock()
+                self._persist_lock = persist_lock
+            with persist_lock:
+                if not model_path.exists():
+                    try:
+                        state_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_pt = state_dir / "global_model.pt.tmp"
+                        tmp_pt.write_bytes(artifact_bytes)
+                        tmp_pt.replace(model_path)
+                    except Exception as exc:
+                        logger.warning("Failed to persist initial model artifact for %s: %s", self.experiment_id, exc)
+        return artifact_bytes
+        return artifact_bytes
 
     def _record_aggregated_round(
         self,
@@ -587,6 +807,8 @@ class ExperimentRunner:
                 "global_accuracy": accuracy_val,
                 "metrics": snapshot,
             })
+
+        self.persist_state(save_weights=True)
 
         return {
             "round_entry": round_entry,
@@ -769,7 +991,7 @@ class ExperimentRunner:
             "protocol": "unavailable",
         }
         if self.trainer is not None and hasattr(self.trainer, "_measure_live_mia") and server is not None:
-            mia_metrics = self.trainer._measure_live_mia(self.current_round, max_samples=128)
+            mia_metrics = self.trainer._measure_live_mia(self.current_round, max_samples=32)
 
         with self._lock:
             history = list(self.metrics_history)
@@ -811,6 +1033,26 @@ class ExperimentRunner:
         mechanism = getattr(self.trainer, "privacy_mechanism", None) or (
             "dp_fedavg" if getattr(self.config, "epsilon", 0) > 0 else "fedavg"
         )
+
+        # Record live MIA measurements back into the latest privacy metric entry so charts reflect evaluated leakage
+        if mia_rate is not None:
+            with self._lock:
+                if self.metrics_history:
+                    priv_list = self.metrics_history[-1].get("metrics", {}).setdefault("privacy", [])
+                    if priv_list:
+                        priv_list[-1]["mia_success_rate"] = mia_rate
+                        priv_list[-1]["mia_auc"] = mia_auc
+                    else:
+                        priv_list.append({
+                            "round": self.current_round,
+                            "round_number": self.current_round,
+                            "epsilon": current_epsilon,
+                            "delta": getattr(self.config, "delta", 1e-5),
+                            "mia_success_rate": mia_rate,
+                            "mia_auc": mia_auc,
+                            "timestamp": time.time(),
+                        })
+            self.persist_state(save_weights=False)
 
         report_payload = {
             "experiment_id": self.experiment_id,
@@ -854,6 +1096,11 @@ def _latest(metrics: Optional[List[Dict[str, Any]]], key: str) -> Optional[Any]:
 
 
 def build_trainer(config: ExperimentConfig, **hooks: Any) -> MainTrainer:
+    init_from_pretrained = hooks.pop("init_from_pretrained", True)
+    num_layers = hooks.pop("num_layers", None)
+    vocab_size = hooks.pop("vocab_size", None)
+    max_positions = hooks.pop("max_positions", None)
+
     resolved = ConfigurationSystem.from_dict(config.to_training_config())
     model_config = resolved.get_section("model")
     input_dim = 38 if config.dataset == "SMD" else 41
@@ -866,6 +1113,10 @@ def build_trainer(config: ExperimentConfig, **hooks: Any) -> MainTrainer:
         model_name="gpt2",
         freeze_backbone=model_config["freeze_backbone"],
         dropout=model_config.get("dropout", 0.1),
+        init_from_pretrained=init_from_pretrained,
+        num_layers=num_layers,
+        vocab_size=vocab_size,
+        max_positions=max_positions,
     )
     # Resolve the on-disk data location. `data_path` is the dataset *root*
     # (e.g. ./data); the loader expects the dataset-specific dir under it

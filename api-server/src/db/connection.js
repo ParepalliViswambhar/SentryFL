@@ -57,7 +57,26 @@ const schemaStatements = [
     requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     sent_at TIMESTAMPTZ
   )`,
+  `CREATE TABLE IF NOT EXISTS experiment_metrics (
+    experiment_id VARCHAR(120) NOT NULL,
+    round_number INTEGER NOT NULL,
+    metric_category VARCHAR(40) NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (experiment_id, round_number, metric_category)
+  )`,
+  `CREATE TABLE IF NOT EXISTS config_templates (
+    config_id UUID PRIMARY KEY,
+    name VARCHAR(120) NOT NULL,
+    config JSONB NOT NULL DEFAULT '{}'::jsonb,
+    is_public BOOLEAN NOT NULL DEFAULT FALSE,
+    tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
   'CREATE INDEX IF NOT EXISTS experiments_user_created_idx ON experiments (user_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS experiment_metrics_exp_cat_idx ON experiment_metrics (experiment_id, metric_category, round_number ASC)',
   'CREATE INDEX IF NOT EXISTS mia_requests_client_idx ON mia_report_requests (client_user_id, requested_at DESC)',
   'CREATE INDEX IF NOT EXISTS mia_requests_status_idx ON mia_report_requests (status, requested_at DESC)',
   'CREATE INDEX IF NOT EXISTS audit_logs_timestamp_idx ON audit_logs (timestamp DESC)',

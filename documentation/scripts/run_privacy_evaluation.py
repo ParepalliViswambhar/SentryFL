@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import TensorDataset
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sentryfl.evaluation.research_reports import ResearchReport
 from sentryfl.privacy.differential_privacy import DifferentialPrivacyModule

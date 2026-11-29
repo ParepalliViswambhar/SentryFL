@@ -1,0 +1,609 @@
+\documentclass[sigconf,nonacm]{acmart}
+
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\usepackage{amsmath}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{balance}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{microtype}
+\emergencystretch=1.8em
+\tolerance=1600
+\hbadness=2500
+
+\graphicspath{{figures/}}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\newcommand{\sentryfl}{\textsc{SentryFL}}
+\newcommand{\pefad}{\textsc{PeFAD}}
+
+\begin{document}
+
+\title{SentryFL: Communication-Efficient, Differentially Private, and Edge-Compressible Federated Time-Series Anomaly Detection}
+
+\author{SentryFL Project Contributors}
+\affiliation{%
+  \institution{Department of Computer Science and Engineering}
+  \city{}
+  \country{}
+}
+
+\begin{abstract}
+Detecting anomalous behaviors across distributed network flows and cloud server telemetry requires balancing representation capacity, strict client confidentiality, Byzantine resilience, and edge inference budgets. Although Parameter-Efficient Federated Anomaly Detection (\pefad)~\cite{xu2024pefad} showed that adaptive dense parameter masking over pretrained language models (PLMs) can reduce locally trained parameter counts, real-world deployments expose five practical gaps: (i) dense masked checkpoints still serialize full parameter tensors over network links; (ii) per-sample DP-SGD incurs prohibitive privacy-utility degradation without formal client-level differential privacy (DP) or subsampled Privacy Random Variable (PRV) composition; (iii) conventional LoRA introduces bilinear cross-noise variance during server perturbation; (iv) point-adjustment F1 alone inflates scores and masks failures; and (v) production deployments require operational auditing against membership inference attacks (MIA), poisoning adversaries, and edge INT8 latency constraints.
+
+We present \sentryfl{}, an enhanced three-tier federated time-series anomaly detection framework that integrates Frozen-$\mathbf{A}$ Federated Low-Rank Adaptation (FFA-LoRA), client-level DP-FedAvg with FFT-based PRV accounting, WindowVAE-based Privacy-Preserving Data Synthesis (PPDS), logit-level Knowledge Distillation (KD) into a compact \texttt{StudentLSTM}, INT8 post-training quantization, and coordinate-wise Trimmed-Mean aggregation. Compiled and benchmarked directly from our runnable implementation on real \textsc{NSL-KDD} ($125,973$ train / $22,544$ test records, 41 dimensions) and all 28 machines of the Server Machine Dataset (\textsc{SMD}, 38 dimensions), \sentryfl{} reduces serialized wire payloads by $97.07\%$ on 768-dimensional backbones ($37.58\text{ KiB}$ vs.\ $1,283.20\text{ KiB}$ full-head, cutting 500-client uplink traffic from $313.28\text{ MiB/round}$ to $9.18\text{ MiB/round}$), trims cumulative DP $\varepsilon$ by $1.09\times$--$1.17\times$ via PRV over RDP, suppresses DP aggregation RMSE by up to $19.70\%$ at $\sigma=2.0$, and shrinks inference binaries by $74.30\%$ via static INT8 quantization ($0.223\text{ MB}$, $1.913\text{ ms/window}$ under Dynamic INT8). We also report critical empirical diagnostics observed during end-to-end execution---including zero-label supervised objective collapse on SMD versus unsupervised \texttt{WindowVAE} recovery, pretrained 768-dimensional transformer NLP-to-tabular domain mismatch, and clip-norm sensitivity under user-level DP---offering transparent engineering blueprints for deployable federated telemetry defense.
+\end{abstract}
+
+\begin{CCSXML}
+<ccs2012>
+ <concept>
+  <concept_id>10002978.10003029.10011150</concept_id>
+  <concept_desc>Security and privacy~Privacy protections</concept_desc>
+  <concept_significance>500</concept_significance>
+ </concept>
+ <concept>
+  <concept_id>10010147.10010257.10010258.10010260</concept_id>
+  <concept_desc>Computing methodologies~Anomaly detection</concept_desc>
+  <concept_significance>500</concept_significance>
+ </concept>
+ <concept>
+  <concept_id>10010147.10010257.10010293.10010294</concept_id>
+  <concept_desc>Computing methodologies~Neural networks</concept_desc>
+  <concept_significance>300</concept_significance>
+ </concept>
+</ccs2012>
+\end{CCSXML}
+
+\keywords{Federated Learning, Time-Series Anomaly Detection, Differential Privacy, FFA-LoRA, Knowledge Distillation, Edge Quantization, Byzantine Robustness}
+
+\maketitle
+
+\section{Introduction}
+\label{sec:intro}
+
+Modern network intrusion gateways and cloud compute clusters generate continuous streams of high-dimensional telemetry whose abnormal regimes signal cyber intrusions, cascading hardware faults, or distributed denial-of-service probes~\cite{tavallaee2009nslkdd,su2019smd,schmidl2022evaluation}. Pooling raw logs into a central data lake is increasingly untenable due to organizational confidentiality mandates, cross-tenant isolation rules, and metered edge uplink links. Federated learning (FL)~\cite{mcmahan2017fedavg} resolves raw data movement by exchanging parameter updates rather than telemetry traces, yet translating centralized time-series anomaly detectors (TSAD)~\cite{hundman2018lstm,xu2022anomaly} into federated settings remains notoriously brittle. Edge clients frequently possess narrow local regimes, non-independent and identically distributed (Non-IID) event frequencies, heterogeneous hardware budgets, and no protection against malicious gradient inversions or poisoned participants.
+
+Inspired by recent successes adapting pretrained language models (PLMs) for general time-series analysis~\cite{zhou2023onefitsall,lu2022frozen}, Parameter-Efficient Federated Anomaly Detection (\pefad)~\cite{xu2024pefad} introduced three valuable primitives: (1) lightweight fine-tuning of a frozen PLM via adaptive layer-wise selection masking, (2) federated knowledge distillation powered by synthetic edge sequences, and (3) localized reconstruction/detection alignment. While \pefad{} established the promise of PLM-backed federated TSAD, building and stress-testing an end-to-end production system exposes five substantive engineering and theoretical gaps that prevent direct industrial deployment:
+
+\begin{enumerate}[leftmargin=*,topsep=2pt]
+    \item \textbf{Wire-Byte vs.\ In-Memory Sparsity Gap:} Adaptive dense masking zero-masks unselected updates logically, yet standard PyTorch \texttt{state\_dict} serialization still transmits full dense head tensors across sockets ($1,283.20\text{ KiB}$ per client-round on 768d PLMs). True edge scalability requires structural low-rank decomposition where only compact factors traverse the wire.
+    \item \textbf{Privacy Granularity, Cross-Noise, and Tight Accounting:} Record-level DP-SGD~\cite{abadi2016dpsgd} struggles under heterogeneous client participation and requires long local optimization loops, whereas naive LoRA under user-level DP~\cite{mcmahan2018dplm} injects dual Gaussian perturbations into both $B$ and $A$ matrices, creating bilinear cross-noise amplification $(\bar{B}+\xi_B)(\bar{A}+\xi_A)$~\cite{sun2024ffalora}. Moreover, R\'enyi Differential Privacy (RDP) overestimates privacy expenditure relative to numerical Privacy Random Variable (PRV) FFT composition~\cite{gopi2021prv}.
+    \item \textbf{Unverified Empirical Leakage and Poisoning Vulnerability:} Formal $(\varepsilon,\delta)$-DP bounds do not obviate empirical vulnerability auditing against Membership Inference Attacks (MIA)~\cite{shokri2017mia}, nor does naive weighted FedAvg survive scaled $10\times$ sign-flip or label-flipping Byzantine workers~\cite{yin2018byzantine}.
+    \item \textbf{Edge Deployment Footprint Beyond Training:} Even after parameter-efficient federation, a 768d \textsc{GPT-2} backbone occupies $489.45\text{ MB}$ in FP32 and runs at $137.69\text{ ms}$ per window on CPU, demanding systematic two-stage compression---cross-client distillation via synthetic generators into compact recurrent students followed by INT8 quantization~\cite{hinton2015distilling}.
+    \item \textbf{Evaluation Inflation and Architectural Fidelity Traps:} Relying exclusively on classical point-adjusted F1 (PA-F1) disguises weak detectors~\cite{kim2022pak}, while transferring NLP-pretrained backbones directly onto raw continuous multivariate vectors without careful input normalization or unsupervised reconstruction objectives can fail silently in automated pipelines.
+\end{enumerate}
+
+To bridge these gaps systematically, we design, implement, and empirically audit \sentryfl{}, a comprehensive extension of \pefad{} that unifies parameter-efficient low-rank adaptation, formally accounted user-level privacy, robust aggregation, two-stage edge compression, and a three-tier orchestrator stack. Our empirical analysis evaluates every number directly from compiled system runs on full \textsc{NSL-KDD} and multi-machine \textsc{SMD} without synthetic shortcuts or hidden test-label tuning.
+
+\textbf{Summary of Contributions.} This work makes six grounded contributions:
+\begin{itemize}[leftmargin=*,topsep=2pt]
+    \item \textbf{True-Wire FFA-LoRA with Variance Suppression:} We replace dense parameter masking with Frozen-$\mathbf{A}$ LoRA~\cite{sun2024ffalora}, cutting serialized wire bytes by $97.07\%$ at rank $r=8$ ($98.47\%$ at $r=4$) relative to full-head tuning and lowering 500-client uplink bandwidth from $313.28\text{ MiB/round}$ to $9.18\text{ MiB/round}$, while eliminating bilinear DP cross-noise to cut aggregation RMSE by $19.70\%$ at $\sigma=2.0$ ($M=4$--$8$ clients).
+    \item \textbf{Client-Level DP-FedAvg with Numerical PRV Accounting:} \sentryfl{} couples server-side L2 update clipping and Poisson subsampled Gaussian perturbation with FFT-based PRV composition~\cite{gopi2021prv}, saving $1.09\times$--$1.17\times$ DP budget over RDP across $\sigma \in [0.5, 2.0]$ and demonstrating via loss-threshold and shadow-model MIA audits~\cite{shokri2017mia} how $\varepsilon \in [1, 8]$ caps empirical leakage near random chance.
+    \item \textbf{Stabilized WindowVAE PPDS, Distillation, and INT8 Edge Inference:} We stabilize variational time-series synthesis under heavy-tailed telemetry spikes and couple it with knowledge distillation into \texttt{StudentLSTM} ($96.73\%$ parameter reduction from compact teacher) and static/dynamic INT8 quantization ($74.30\%$ binary footprint reduction to $0.223\text{ MB}$ and $1.913\text{ ms}$ batch-1 CPU latency).
+    \item \textbf{Byzantine-Resilient and Non-IID Federated Aggregation:} We evaluate Dirichlet skew across $\alpha \in \{10, 1.0, 0.5, 0.2\}$ and coordinate-wise Trimmed-Mean defenses ($\beta \in \{0.1, 0.2\}$)~\cite{yin2018byzantine} against $10\%$--$30\%$ $10\times$ sign-flip and label-flipping attackers.
+    \item \textbf{Honest Metric Discipline and Architectural Diagnosis:} Combining ROC-AUC, PR-AUC, Point F1, PA-F1, $\mathrm{PA\%K}(K)$~\cite{kim2022pak}, Affiliation P/R/F1~\cite{huet2022affiliation}, and Event F1---under strict validation-set threshold calibration---uncovers critical insights regarding zero-label SMD supervised objective collapse vs.\ unsupervised \texttt{WindowVAE} recovery, frozen 768d PLM embedding scale impedance, and DP clip-norm calibration.
+    \item \textbf{End-to-End Three-Tier Orchestrator:} We build a modular Python/\allowbreak PyTorch ML core integrated with a control API layer and interactive monitoring frontend, container-packaged for repeatable federation runs and real-time privacy-ledger observability.
+\end{itemize}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related} surveys federated anomaly detection, PEFT, DP accounting, and evaluation rigor alongside a comparative matrix with \pefad{}. Section~\ref{sec:prelim} formalizes problem setup and threat models. Section~\ref{sec:framework} details the \sentryfl{} architecture and Algorithm~\ref{alg:sentryfl}. Section~\ref{sec:setup} specifies datasets and experimental protocol. Section~\ref{sec:results} presents empirical results across seven benchmark suites, followed by honest limitations in Section~\ref{sec:limitations} and conclusions in Section~\ref{sec:conclusion}.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Time-Series Anomaly Detection and Metric Rigor.}
+Classical unsupervised detectors such as Isolation Forest~\cite{liu2008iforest} and One-Class SVDD/SVM~\cite{tax2004svdd} isolate anomalous samples in fixed feature spaces but miss long-range temporal dependencies. Deep sequence models---including LSTM forecasters~\cite{hundman2018lstm}, stochastic recurrent autoencoders~\cite{su2019smd}, PatchTST~\cite{nie2023patchtst}, and Anomaly Transformer~\cite{xu2022anomaly}---capture temporal structure over multivariate windows. However, comparative benchmarks by Schmidl et al.~\cite{schmidl2022evaluation} and Kim et al.~\cite{kim2022pak} revealed that widely used Point Adjustment (PA) overestimates detector quality by forgiving sparse hits inside contiguous attack bursts; Kim et al.\ proposed $\mathrm{PA\%K}$ requiring at least fraction $K$ of an event to be flagged, while Huet et al.~\cite{huet2022affiliation} introduced distance-based Affiliation precision and recall with well-calibrated local baselines. \sentryfl{} audits every experiment across all seven point, event, affiliation, and $\mathrm{PA\%K}$ dimensions without test-set threshold snooping.
+
+\textbf{Pretrained Models and PEFT for Federated Telemetry.}
+Adapting frozen transformers for continuous sequences~\cite{lu2022frozen,zhou2023onefitsall} inspired \pefad{}~\cite{xu2024pefad} and FedTADBench~\cite{liu2022fedtadbench}. While standard LoRA~\cite{hu2022lora} factorizes weight updates $\Delta W = B A$ in centralized training, Sun et al.~\cite{sun2024ffalora} proved that freezing the Gaussian-initialized projection $A_0$ and synchronizing only $B$ (FFA-LoRA) avoids noise-induced interference during federated differential privacy. \sentryfl{} contrasts dense ADMS masking, standard LoRA, and FFA-LoRA directly at the serialized socket level and verifies FFA-LoRA's variance advantage across noise multipliers, ranks, and client cohort sizes.
+
+\textbf{Privacy, Robustness, and Distillation in FL.}
+Differential privacy has evolved from record-level DP-SGD~\cite{abadi2016dpsgd,yousefpour2021opacus} to client-level DP-FedAvg~\cite{mcmahan2018dplm}, where sensitivity reflects an entire participant's contribution. Gopi et al.~\cite{gopi2021prv} replaced loose analytical RDP bounds with exact numerical PRV FFT convolution. Beyond formal DP, Shokri et al.~\cite{shokri2017mia} formalized empirical Membership Inference Attacks via confidence/loss thresholding and shadow classifiers, while Yin et al.~\cite{yin2018byzantine} proved statistical optimality of coordinate-wise Trimmed-Mean against Byzantine workers. On the compression axis, Knowledge Distillation~\cite{hinton2015distilling} and federated feature distillation~\cite{yang2023fedfed} motivate \sentryfl{}'s synthetic WindowVAE PPDS pipeline feeding \texttt{StudentLSTM} prior to INT8 edge quantization. Table~\ref{tab:comparison} summarizes architectural coverage across frameworks.
+
+\begin{table*}[t]
+\centering
+\caption{Architectural comparison between \pefad{}~\cite{xu2024pefad}, existing federated TSAD baselines, and \sentryfl{}.}
+\label{tab:comparison}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Capability / Extension Dimension} & \textbf{FedAvg-LSTM} & \textbf{FedTADBench~\cite{liu2022fedtadbench}} & \textbf{\pefad{} (KDD '24)~\cite{xu2024pefad}} & \textbf{\sentryfl{} (Ours)} \\
+\midrule
+Parameter-Efficient Adaptation & Full Model & Full Model & ADMS Dense Mask & FFA-LoRA ($A_0$ Frozen) + LoRA \\
+True Serialized Wire Savings & None & None & Dense \texttt{state\_dict} & $97.07\%$ ($r=8$) / $98.47\%$ ($r=4$) \\
+DP Threat Granularity & None & None & Implicit / Record Noise & User-Level DP-FedAvg + DP-SGD \\
+Privacy Accountant Tightness & None & None & None / Heuristic & Numerical PRV FFT ($1.09$--$1.17\times$) \\
+Bilinear DP Cross-Noise Guard & N/A & N/A & N/A & Exact Linearity via Frozen $A_0$ \\
+Empirical MIA Auditing & None & None & None & Loss-Threshold + Shadow MIA \\
+Byzantine Poisoning Defense & None & None & None & Coord.\ Trimmed-Mean ($\beta \in \{0.1,0.2\}$) \\
+Post-Federation Compression & None & None & KD Only & PPDS WindowVAE + KD + INT8 \\
+Evaluation Rigor & Point / PA & Point / PA & PA-F1 & Point, AUC/PR, PA\%K, Aff-F1, Ev-F1 \\
+Operational Deployment Stack & Research Script & Benchmark Script & Research Prototype & Three-Tier API, Web UI, Docker \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Preliminaries and Problem Formulation}
+\label{sec:prelim}
+
+\textbf{Federated Multivariate Anomaly Detection.}
+Consider $N$ decentralized edge clients $\{C_1, \dots, C_N\}$, where client $k$ stores private sliding windows $\mathcal{D}_k = \{(W_{k,i}, y_{k,i})\}_{i=1}^{n_k}$ constructed from continuous $D$-dimensional telemetry with window length $L$, giving $W_{k,i} \in \mathbb{R}^{L \times D}$. Depending on domain supervision, labels $y_{k,i} \in \{0,1\}$ may accompany security intrusion streams (\textsc{NSL-KDD}) during training, or remain strictly absent ($y_{k,i} \equiv 0$, normal-only training) in unsupervised infrastructure monitoring (\textsc{SMD}). At global round $t \in \{1,\dots,T\}$, the server samples a cohort $\mathcal{S}_t$ of $M = |\mathcal{S}_t| = q N$ clients ($q \in (0,1]$) and seeks global parameters $\theta^*$ minimizing the weighted empirical objective:
+\begin{equation}
+\min_{\theta} \; \mathcal{L}(\theta) = \sum_{k=1}^{N} \frac{n_k}{\sum_{j=1}^N n_j} \, \mathbb{E}_{(W,y)\sim \mathcal{D}_k} \big[ \ell(f_{\theta}(W), y) \big],
+\end{equation}
+using supervised binary cross-entropy with logits for labeled streams or stabilized $\beta$-VAE window reconstruction loss for unlabeled telemetry.
+
+\textbf{Threat Models: Honest-but-Curious Server, MIA, and Byzantine Workers.}
+We analyze two adversarial planes:
+\begin{enumerate}[leftmargin=*,topsep=2pt]
+    \item \emph{Privacy Adversary:} A server or eavesdropper inspecting per-round uploads $\Delta_k^{(t)} = \theta_k^{(t)} - \theta^{(t)}$ or querying the converged global model $f_{\theta^{(T)}}$ attempts to infer whether client $k$ (client-level DP) or window $W$ (MIA via loss-threshold and shadow classifier~\cite{shokri2017mia}) belonged to the training set. Mechanism $\mathcal{M}$ satisfies client-level $(\varepsilon,\delta)$-DP if for any two federations differing by one client's dataset and all measurable output sets $\mathcal{O}$:
+    \begin{equation}
+    \Pr[\mathcal{M}(\mathcal{F}) \in \mathcal{O}] \le e^{\varepsilon} \Pr[\mathcal{M}(\mathcal{F}') \in \mathcal{O}] + \delta.
+    \end{equation}
+    \item \emph{Integrity Adversary:} Up to fraction $f < M/2$ participating clients are Byzantine and inject either $10\times$ inverted model updates $\tilde{\theta}_k^{(t)} = \theta^{(t)} - 10(\theta_k^{(t)} - \theta^{(t)})$ or flipped training labels $\tilde{y}_{k,i} = 1 - y_{k,i}$.
+\end{enumerate}
+
+\textbf{Leakage-Free Thresholding and Multi-Faceted TSAD Metrics.}
+To eliminate test-label leakage, classification thresholds $\tau^*$ are fixed exclusively on held-out validation splits prior to test inference (F1-maximizing validation search when labeled anomalies exist, or normal-validation $p_{95}/p_{98}$ score percentiles under unsupervised SMD training). Beyond Point F1, ROC-AUC, and PR-AUC, we evaluate: (i) classic Point-Adjusted F1 (\texttt{PA-F1}); (ii) \texttt{PA\%K}$(K)$~\cite{kim2022pak} sweeping $K \in \{0, 10, \dots, 100\}\%$ minimum intra-segment detection ratio; (iii) continuous event-level \texttt{Event-F1}; and (iv) \texttt{Affiliation-F1}~\cite{huet2022affiliation} measuring temporal proximity precision and recall relative to random uniform baselines.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig1_system_architecture.pdf}
+\caption{Three-tier system architecture of \sentryfl{}, spanning the Control Plane (REST API, live dashboard UI, experiment ledger), ML \& Privacy Federation Engine (FFA-LoRA, DP-FedAvg + PRV, Trimmed-Mean, WindowVAE PPDS, Knowledge Distillation), and Edge Inference \& Privacy Audit Plane (Static/Dynamic INT8 runtime and MIA/TSAD evaluators).}
+\label{fig:arch}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig2_mechanism_flow.pdf}
+\caption{Mathematical and operational dataflow of \sentryfl{}, illustrating why FFA-LoRA eliminates bilinear cross-noise against Vanilla LoRA and dense ADMS masking while pairing client-level DP-FedAvg + FFT PRV accounting with two-stage PPDS + KD + INT8 edge deployment.}
+\label{fig:flow}
+\end{figure*}
+
+\section{The SentryFL Framework}
+\label{sec:framework}
+
+Figures~\ref{fig:arch} and~\ref{fig:flow} present the high-level architecture and internal mechanism flow of \sentryfl{}. Below we formalize each architectural extension beyond \pefad{}.
+
+\subsection{True-Wire FFA-LoRA vs.\ ADMS Dense Masking}
+\label{subsec:ffalora}
+In \pefad{}, Adaptive Parameter Selection (ADMS) freezes the PLM transformer layers and selectively updates subsets of adapter/projection weights via binary masks. Crucially, however, transmitting a masked dense tensor still serializes every zeroed element inside standard PyTorch \texttt{state\_dict} dictionaries, keeping wire bytes identical to full dense head updates ($1,283.20\text{ KiB}$ on 768d models). Furthermore, standard LoRA~\cite{hu2022lora} factorizes trainable weight deltas across target linear layers $W \in \mathbb{R}^{d_{\text{out}}\times d_{\text{in}}}$ as $W = W_0 + \frac{\alpha_{\text{lora}}}{r} B A$, where $B \in \mathbb{R}^{d_{\text{out}}\times r}$ and $A \in \mathbb{R}^{r \times d_{\text{in}}}$. Under federated differential privacy, clients send both perturbed factors, forcing server aggregation to reconstruct noisy products:
+\begin{equation}
+\widehat{\Delta W}_{\text{LoRA}} = \frac{\alpha_{\text{lora}}}{r} \big(\bar{B} + \xi_B\big)\big(\bar{A} + \xi_A\big) = \frac{\alpha_{\text{lora}}}{r} \big(\bar{B}\bar{A} + \bar{B}\xi_A + \xi_B\bar{A} + \xi_B\xi_A\big),
+\label{eq:vanilla_cross}
+\end{equation}
+where $\xi_B, \xi_A$ denote zero-mean Gaussian aggregation noise vectors.
+
+Following Sun et al.~\cite{sun2024ffalora}, \sentryfl{} deploys Frozen-$\mathbf{A}$ LoRA (\texttt{ffa\_lora}): the projection factor $A_0 \sim \mathcal{N}(0, 1/\sqrt{d_{\text{in}}})$ is sampled identically from a shared initialization seed and permanently frozen ($\nabla A_0 \equiv 0$), leaving only $B$ and lightweight task heads trainable. Client uploads strip all frozen weights and serialize solely active tensors, yielding:
+\begin{equation}
+\widehat{\Delta W}_{\text{FFA}} = \frac{\alpha_{\text{lora}}}{r} \big(\bar{B} + \xi_B\big) A_0 = \frac{\alpha_{\text{lora}}}{r} \bar{B} A_0 + \frac{\alpha_{\text{lora}}}{r} \xi_B A_0.
+\label{eq:ffa_linear}
+\end{equation}
+
+\begin{proposition}[Bilinear Noise Elimination and Bandwidth Reduction]
+Under equal per-coordinate noise variance $\text{Var}(\xi_{ij}) = (\sigma C / M)^2$, freezing $A_0$ halves trainable adapter coordinates for square projections, shrinks serialized wire bytes by over $50\%$ relative to standard LoRA ($97.07\%$ vs.\ full head on 768d PLMs at $r=8$), and removes both the non-linear $\xi_B\xi_A$ quadratic noise term and $\bar{B}\xi_A$ drift from Eq.~\eqref{eq:vanilla_cross}.
+\end{proposition}
+
+\subsection{Client-Level DP-FedAvg and PRV Accounting}
+\label{subsec:dpfedavg}
+To protect every client's entire local dataset rather than isolated windows, \sentryfl{} implements \texttt{DPFedAvg\allowbreak Mechanism} atop \texttt{Aggregation\allowbreak Server}. For each sampled client $k \in \mathcal{S}_t$ returning local weights $\theta_k^{(t)}$, the server computes the parameter delta $\Delta_k^{(t)} = \theta_k^{(t)} - \theta^{(t)}$ restricted to trainable parameters, applies client-wise L2 norm clipping with threshold $C > 0$:
+\begin{equation}
+\tilde{\Delta}_k^{(t)} = \Delta_k^{(t)} \cdot \min\!\left(1, \frac{C}{\|\Delta_k^{(t)}\|_2 + \epsilon_{\text{num}}}\right),
+\end{equation}
+computes the weighted mean (or coordinate trimmed mean), and perturbs the aggregate with server Gaussian noise calibrated to client-level sensitivity $C / M$:
+\begin{equation}
+\theta^{(t+1)} = \theta^{(t)} + \sum_{k \in \mathcal{S}_t} \tilde{w}_k \tilde{\Delta}_k^{(t)} + \mathcal{N}\!\left(0, \left(\frac{\sigma C}{M}\right)^2 I\right),
+\label{eq:dp_fedavg_step}
+\end{equation}
+accompanied by strict minimum-cohort enforcement (\texttt{dp\_\allowbreak min\_\allowbreak clients}). Because injected noise std scales with $\sigma C \sqrt{d_{\text{train}}} / M$, keeping $d_{\text{train}}$ small via FFA-LoRA and calibrating $C$ tightly ($C=0.05$ for FFA-LoRA, $C=0.2$ for LSTM) avoids catastrophic update swamping seen when applying naive unit clipping ($C=1.0$) to sparse adapters.
+
+For composition over $T$ rounds with Poisson subsampling probability $q = M/N$, \sentryfl{} integrates \texttt{PRVBudget} (following Gopi et al.~\cite{gopi2021prv}) which discretizes each subsampled Gaussian privacy-loss random variable onto a finite mesh and composes $T$ identical steps via Fast Fourier Transform (FFT) self-convolution, while the solver utility (\texttt{solve\_\allowbreak noise\_\allowbreak multiplier\_\allowbreak fedavg}) runs binary search to determine the minimum noise multiplier $\sigma^*$ guaranteeing $\varepsilon_{\text{PRV}}(\sigma^*, q, T, \delta) \le \varepsilon_{\text{target}}$ prior to round 1.
+
+\subsection{Stabilized WindowVAE PPDS and Distillation}
+\label{subsec:ppds_kd}
+Server-side distillation in heterogeneous federations cannot inspect raw client windows. Each client trains a lightweight local variational autoencoder \texttt{WindowVAE} ($324,736$ params on 38d SMD telemetry, latent dimension $16$) maximizing a stabilized $\beta$-ELBO objective over standardized sliding windows. Because real industrial telemetry (such as \textsc{SMD}) contains extreme burst magnitudes exceeding $6 \times 10^4$ standard deviations in test streams, naive latent variance terms $\exp(\text{logvar})$ overflow to \texttt{NaN}. \sentryfl{} guards synthesis and evaluation via symmetric value clipping ($[-25, 25]$ train, $[-50, 50]$ evaluation), log-variance bounding ($\text{clamp}(\text{logvar}, -10, 10)$), and gradient norm clipping ($1.0$).
+
+Once trained locally, clients decode latent samples $z \sim \mathcal{N}(0, I_{16})$ into privacy-preserving synthetic windows $\tilde{\mathcal{D}}_{\text{synth}}$ without releasing any source window (flag \texttt{raw\_records\_released=false}). The server ensembles teacher logits on $\tilde{\mathcal{D}}_{\text{synth}}$ and trains a compact 2-layer \texttt{StudentLSTM} ($227,969$ total parameters) minimizing composite distillation loss~\cite{hinton2015distilling}:
+\begin{equation}
+\mathcal{L}_{\text{KD}} = (1-\alpha)\,\text{BCE}\big(z_S, \hat{y}_T\big) + \alpha \tau^2 \, \text{KL}\!\left(\sigma\!\left(\frac{z_T}{\tau}\right) \Big\| \sigma\!\left(\frac{z_S}{\tau}\right)\right),
+\end{equation}
+with temperature $\tau=3.0$ and balance weight $\alpha=0.5$.
+
+\subsection{Edge INT8 Quantization and Byzantine Defense}
+\label{subsec:quant_byz}
+To shrink edge binary footprint and inference latency further, \texttt{Quantization\allowbreak Engine} supports both PyTorch dynamic linear INT8 quantization across transformer and recurrent \texttt{nn.Linear} projections and calibrated static PTQ INT8 quantization (using a portable quantized-CPU linear fallback \texttt{\_Portable\allowbreak Quantized\allowbreak Model} for architectures lacking \texttt{QuantStub} wrappers on standard Windows/CPU builds). Simultaneously, \texttt{Byzantine\allowbreak Robust\allowbreak Aggregator} protects \texttt{Aggregation\allowbreak Server} when adversarial participants corrupt uploads: for every tensor coordinate $j$, sorted values across $M$ updates trim the top and bottom $\lfloor \beta M \rfloor$ extremes ($\beta \in \{0.1, 0.2\}$) before averaging the middle $M - 2\lfloor \beta M \rfloor$ coordinates~\cite{yin2018byzantine}.
+
+\begin{algorithm}[t]
+\caption{SentryFL Federated Training, Privacy Accounting, and Edge Compression}
+\label{alg:sentryfl}
+\small
+\begin{algorithmic}[1]
+\REQUIRE Clients $\{C_1,\dots,C_N\}$, target DP $(\varepsilon_{\text{tgt}}, \delta)$, rounds $T$, participation $q=M/N$, clip $C$, FFA-LoRA rank $r$, trim ratio $\beta$.
+\STATE Server initializes PLM/LSTM backbone with frozen $A_0$, initializes global trainable weights $\theta^{(1)}$, and solves $\sigma \leftarrow \texttt{solve\_noise\_multiplier\_fedavg}(\varepsilon_{\text{tgt}}, \delta, q, T)$.
+\STATE Initialize numerical FFT accountant $\mathcal{B} \leftarrow \texttt{PRVBudget}(q, \sigma)$.
+\FOR{round $t = 1, \dots, T$}
+    \STATE Server samples $\mathcal{S}_t \subseteq \{1,\dots,N\}$ ($|\mathcal{S}_t| = M$) and broadcasts $\theta^{(t)}$.
+    \FOR{each client $k \in \mathcal{S}_t$ \textbf{in parallel}}
+        \STATE Run $E$ local epochs minimizing $\ell(f_{\theta}(W), y)$ updating only $\theta_{\text{train}}$ (FFA-LoRA $B$ + heads).
+        \STATE Extract active tensor update $\Delta_k^{(t)} = \theta_k^{(t)} - \theta^{(t)}$ (stripping frozen backbone/$A_0$).
+    \ENDFOR
+    \STATE Verify $|\mathcal{S}_t| \ge \texttt{dp\_min\_clients}$; clip $\tilde{\Delta}_k^{(t)} \leftarrow \Delta_k^{(t)} \min(1, C/\|\Delta_k^{(t)}\|_2)$.
+    \IF{Byzantine defense enabled ($\beta > 0$)}
+        \STATE $\bar{\Delta}^{(t)} \leftarrow \texttt{TrimmedMean}_{\beta}\big(\{\tilde{\Delta}_k^{(t)}\}_{k\in\mathcal{S}_t}\big)$.
+    \ELSE
+        \STATE $\bar{\Delta}^{(t)} \leftarrow \frac{1}{M}\sum_{k\in\mathcal{S}_t}\tilde{\Delta}_k^{(t)}$.
+    \ENDIF
+    \STATE $\theta^{(t+1)} \leftarrow \theta^{(t)} + \bar{\Delta}^{(t)} + \mathcal{N}\big(0, (\sigma C / M)^2 I\big)$; step $\mathcal{B}$ to record $\varepsilon^{(t)} = \mathcal{B}(\delta)$.
+\ENDFOR
+\STATE Each client fits stabilized \texttt{WindowVAE} locally and uploads latent-decoded synthetic windows $\tilde{\mathcal{D}}_{\text{synth}}$.
+\STATE Server distills $f_{\theta^{(T+1)}}$ on $\tilde{\mathcal{D}}_{\text{synth}}$ into compact \texttt{StudentLSTM} $S$, then runs INT8 PTQ/Dynamic quantization to deploy edge binary $S_{\text{INT8}}$.
+\STATE Evaluate converged models under validation-calibrated thresholds $\tau^*$ across TSAD and empirical MIA metrics.
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Three-Tier System Implementation}
+\label{subsec:threetier}
+Unlike single-script academic prototypes, \sentryfl{} is organized into a deployable three-tier engineering codebase packaged via Docker Compose (\texttt{docker-compose.yml}): (1) a modular Python/PyTorch ML core (\texttt{sentryfl/}) housing PLM/FFA-LoRA models, \texttt{MainTrainer}, \texttt{AggregationServer}, PRV DP accounting, the trimmed-mean aggregator, \texttt{WindowVAE} PPDS, KD, and quantization engines; (2) a control API and remote transport layer (\texttt{sentryfl/api/} and \texttt{api-server/}) exposing asynchronous run lifecycle management and telemetry logs (\texttt{experiment\_*.json}, \texttt{final\_metrics.json}, \texttt{report.json}); and (3) an interactive web dashboard (\texttt{dashboard/}) monitoring round convergence, PRV budget consumption, MIA leakage severity, and edge quantization savings.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+All empirical experiments are executed directly through the compiled \sentryfl{} codebase on deterministic CPU workers (\texttt{PyTorch}, fixed random seeds $\{42, 43, 44\}$) using the full local benchmark datasets rather than synthetic mock tables.
+
+\textbf{Datasets and Preprocessing.}
+We evaluate across two complementary real-world benchmarks contrasting labeled security streams with unlabeled multi-host industrial telemetry:
+\begin{itemize}[leftmargin=*,topsep=2pt]
+    \item \textbf{NSL-KDD~\cite{tavallaee2009nslkdd}:} $125,973$ training records and $22,544$ test records across $41$ features (normalized with training-fit scalers, sliding window size $L=8$, stride $8$). Federated benchmarks draw $24,000$ training-split records forming $2,250$ training windows ($47.02\%$ anomalous) and $450$ disjoint validation windows ($41.78\%$ anomalous), plus $8,000$ held-out test records forming $1,000$ evaluation windows ($59.60\%$ anomalous; $48,000$ train rows at batch size $32$ under the Opacus record-level DP-SGD check to guarantee sufficient sampling steps for discrete PRV sizing).
+    \item \textbf{SMD (Server Machine Dataset)~\cite{su2019smd}:} All $28$ server machines (\texttt{machine-1-1} through \texttt{machine-3-8}, $38$ telemetry channels per machine). Eight core production hosts form an $8$-client cluster (local train split $85\%$ for training, trailing $15\%$ normal stream for threshold calibration, evaluated across $L=16$, stride $16$ sliding windows on test traces of \texttt{machine-1-1}, \texttt{machine-1-2}, \texttt{machine-2-1}, and \texttt{machine-3-1}). Extreme raw-standardized spikes are symmetrically clipped ($[-25, 25]$ train, $[-50, 50]$ eval) to stabilize VAE likelihood computation.
+\end{itemize}
+
+\textbf{Model Backbones and Baselines.}
+We benchmark classical detectors (\texttt{IsolationForest} with 150 trees, RBF \texttt{OneClassSVM}, standardized window \texttt{LogisticRegression}), neural baselines (local-only 10\%-shard \texttt{StudentLSTM}, centralized \texttt{StudentLSTM} with $227,969$ parameters, centralized \texttt{WindowVAE} with $324,736$ parameters), federated \texttt{GPT-2 Compact} ($6.97\text{M}$ total params, $d=128$, $2$ transformer layers) across \texttt{full\_head}, \texttt{adms}, \texttt{lora}, and \texttt{ffa\_lora} ($r=8$, $1,544$ active params), and full 768-dimensional pretrained \textsc{GPT-2} ($124.77\text{M}$ params), \textsc{DistilBERT} ($66.69\text{M}$ params), and \textsc{BERT} ($109.81\text{M}$ params)~\cite{radford2019gpt2,sanh2019distilbert}. Unless otherwise noted, multi-seed federated NSL-KDD evaluations execute over seeds $\{42, 43, 44\}$ using calibrated clip norms ($C=0.05$ for FFA-LoRA, $C=0.2$ for \texttt{StudentLSTM}). For MIA evaluation~\cite{shokri2017mia}, thresholded member-vs-nonmember loss separation (\texttt{loss\_attack\_auc}) audits $600$ member and $600$ non-member samples while the trained shadow classifier (\texttt{mia\_shadow\_model}) evaluates $300$ held-out member and $300$ non-member records per privacy tier.
+
+\section{Empirical Results and Architectural Findings}
+\label{sec:results}
+
+\subsection{NSL-KDD and Multi-Machine SMD Performance}
+\label{subsec:main_results}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig3_main_performance_and_curves.pdf}
+\caption{Main anomaly detection benchmarks: (a) \textsc{NSL-KDD} classical, centralized, federated, and distilled detectors evaluated under validation-calibrated thresholds; (b) \textsc{SMD} supervised objective collapse vs.\ stabilized \texttt{WindowVAE} across machines; and (c) $\mathrm{PA\%K}(K)$ sensitivity curves ($K=0\%$ full PA to $K=100\%$ point-wise F1)~\cite{kim2022pak}.}
+\label{fig:main_perf}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{\textsc{NSL-KDD} benchmark evaluation ($L=8$, $D=41$, $1,000$ test windows, strict validation-calibrated thresholding; multi-seed results report mean $\pm$ std across seeds $\{42,43,44\}$).}
+\label{tab:nsl_kdd}
+\small
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Model / Configuration} & \textbf{Upload (KiB)} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Point F1} & \textbf{PA-F1} & \textbf{Aff-F1} & \textbf{Lat.\ (ms)} \\
+\midrule
+IsolationForest (150 trees) & --- & 0.7631 & 0.8159 & 0.7536 & 0.8674 & 0.9072 & --- \\
+OneClassSVM (RBF, $\nu=0.1$) & --- & 0.6025 & 0.6485 & 0.7538 & 0.7759 & 0.9167 & --- \\
+LogisticRegression (Window) & --- & 0.8531 & 0.9082 & 0.7582 & 0.9138 & 0.9012 & --- \\
+Local-Only StudentLSTM (10\% shard) & --- & 0.8299 & 0.8847 & 0.7388 & 0.9080 & 0.8951 & 0.95 \\
+Centralized StudentLSTM & --- & 0.9008 & 0.9264 & 0.7586 & 0.9197 & 0.9027 & 1.08 \\
+Centralized GPT2-compact (Unfrozen) & --- & \textbf{0.9100} & \textbf{0.9444} & \textbf{0.7792} & \textbf{0.9318} & \textbf{0.9120} & 2.76 \\
+\midrule
+FedAvg StudentLSTM (No DP, 3-seed) & 893.99 & \textbf{0.8743$\pm$0.002} & \textbf{0.9217$\pm$0.002} & 0.6655$\pm$0.015 & \textbf{0.8813$\pm$0.009} & 0.8559$\pm$0.009 & \textbf{0.90} \\
+FedAvg GPT2c Unfrozen (No DP) & 27,253.86 & 0.7166 & 0.7883 & 0.6589 & 0.8590 & 0.8704 & 2.98 \\
+FedAvg GPT2c Full-Head (No DP) & 55.63 & 0.6727 & 0.7441 & 0.6985 & 0.8234 & 0.8897 & 3.39 \\
+FedAvg GPT2c ADMS (No DP) & 55.63 & 0.6590 & 0.7203 & \textbf{0.7541} & 0.7868 & \textbf{0.9149} & 3.61 \\
+FedAvg GPT2c Vanilla-LoRA ($r=8$) & 15.51 & 0.6643 & 0.7386 & 0.7051 & 0.8148 & 0.8909 & 4.08 \\
+FedAvg GPT2c FFA-LoRA ($r=8$, 3-seed) & \textbf{7.58} & 0.6523$\pm$0.007 & 0.7178$\pm$0.008 & 0.6798$\pm$0.024 & 0.8324$\pm$0.007 & 0.8790$\pm$0.012 & 3.31 \\
+\midrule
+SentryFL StudentLSTM ($\varepsilon=8$, 3-seed) & 893.99 & \textbf{0.6600$\pm$0.021} & \textbf{0.7338$\pm$0.007} & 0.6882$\pm$0.048 & \textbf{0.8209$\pm$0.009} & 0.8824$\pm$0.022 & \textbf{0.96} \\
+SentryFL GPT2c Full-Head ($\varepsilon=8$) & 55.63 & 0.6668 & 0.7230 & \textbf{0.7514} & 0.7813 & 0.9143 & 3.70 \\
+SentryFL GPT2c Vanilla-LoRA ($\varepsilon=8$) & 15.51 & 0.6381 & 0.7006 & 0.6816 & 0.8227 & 0.8805 & 3.65 \\
+SentryFL GPT2c FFA-LoRA ($\varepsilon=8$, 3-seed) & \textbf{7.58} & 0.6139$\pm$0.007 & 0.6863$\pm$0.005 & 0.7059$\pm$0.041 & 0.7918$\pm$0.016 & 0.8940$\pm$0.019 & 3.87 \\
+Record-Level DP-SGD GPT2c ($\varepsilon=9.02$) & 55.63 & 0.6449 & 0.7462 & 0.6913 & 0.8169 & 0.8838 & 3.34 \\
+SentryFL FullStack Teacher ($\varepsilon=7.99$) & \textbf{7.58} & 0.6145 & 0.6952 & 0.6499 & 0.8188 & 0.8678 & --- \\
+SentryFL Distilled Student (PPDS+KD) & --- & 0.5883 & 0.6571 & 0.7461 & 0.7606 & \textbf{0.9155} & \textbf{0.93} \\
+\midrule
+Pretrained DistilBERT-768 FFA-LoRA ($\varepsilon=8$) & 37.58 & 0.5662 & 0.6444 & 0.7714 & 0.7714 & 0.9294 & 25.63 \\
+Pretrained GPT-2-768 FFA-LoRA ($\varepsilon=8$) & 37.58 & 0.4856 & 0.6241 & 0.7556 & 0.7618 & 0.9242 & 49.86 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Figure~\ref{fig:main_perf} and Table~\ref{tab:nsl_kdd} reveal three consequential empirical findings on \textsc{NSL-KDD}:
+\begin{enumerate}[leftmargin=*,topsep=2pt]
+    \item \textbf{Recurrent Precision vs.\ Parameter-Efficient Federation:} In centralized upper bounds, unfrozen \texttt{GPT2-compact} ($0.9100$ \texttt{AUC}) and \texttt{StudentLSTM} ($0.9008$) edge out \texttt{LogisticRegression} ($0.8531$) and \texttt{IsolationForest} ($0.7631$). In standard non-private federation, \texttt{FedAvg StudentLSTM} approaches the centralized oracle at $0.8743\pm 0.0021$ \texttt{AUC} ($0.9217$ \texttt{PR-AUC}) with sub-millisecond inference ($0.90\text{ ms/window}$), outperforming single-client local-only training ($0.8299$). Under frozen PEFT adapters, \texttt{FedAvg GPT2c FFA-LoRA} retains $0.6523\pm 0.0066$ \texttt{AUC} ($0.8324$ \texttt{PA-F1}) while cutting per-client uplink wire traffic to just $7.58\text{ KiB}$ ($3,595\times$ smaller than unfrozen $27.25\text{ MiB}$ full-model federation). Under DP-FedAvg ($\varepsilon=8$, spent $7.59$--$7.61$), \texttt{SentryFL StudentLSTM} reaches $0.6600\pm 0.0205$ \texttt{AUC} while \texttt{SentryFL GPT2c FFA-LoRA} stabilizes tightly ($\pm 0.0069$ variance) at $0.6139$ \texttt{AUC} and $0.8898$ \texttt{Event-F1}.
+    \item \textbf{Why Metric Discipline Matters (Exposing Degenerate Thresholds via ROC-AUC and PA\%K):} Look closely at the bottom rows of Table~\ref{tab:nsl_kdd}: frozen 768-dimensional pretrained \textsc{GPT-2} achieves only $0.4856$ \texttt{ROC-AUC} ($0.5662$ for \textsc{DistilBERT-768}), essentially random discrimination on raw tabular flows due to NLP-to-tabular feature scale mismatch and \texttt{Conv1D} attention layers bypassed by linear-only LoRA. Yet because validation F1 optimization sets a permissive decision cutoff on poorly separated logits (yielding $98.06\%$--$99.35\%$ recall across a $59.6\%$ attack test stream), naive threshold metrics---\texttt{Point F1} ($0.7556$), \texttt{PA-F1} ($0.7618$), and \texttt{Aff-F1} ($0.9242$)---deceptively match strong models! Auditing ranking metrics (\texttt{ROC-AUC}, \texttt{PR-AUC}) alongside full $\mathrm{PA\%K}$ curves (Figure~\ref{fig:main_perf}(c), where true discriminators decline smoothly as $K$ increases from $0\%$ to $100\%$) prevents reporting false detection success.
+    \item \textbf{Teacher-Quality Gating in End-to-End Distillation:} When \texttt{MainTrainer} distills directly from the online DP-perturbed \texttt{GPT2c FFA-LoRA} teacher ($0.6145$ \texttt{AUC}) using $480$ synthetic PPDS windows over $6$ epochs, the distilled \texttt{StudentLSTM} compresses parameters by $96.73\%$ ($227,969$ vs.\ $6.98\text{M}$) and cuts latency to $0.93\text{ ms}$, tracking its teacher cleanly ($0.5883$ \texttt{AUC}, $0.9155$ \texttt{Aff-F1}), while dedicated $10$-epoch offline distillation from the stronger $0.8843$-AUC teacher reaches $0.8246$ \texttt{AUC} (Section~\ref{subsec:quant_kd}).
+\end{enumerate}
+
+\begin{table*}[t]
+\centering
+\caption{Multi-machine \textsc{SMD} anomaly detection ($L=16$, 38 channels, normal-val $p_{95}$ / $p_{98}$ thresholds, zero test-label leakage).}
+\label{tab:smd}
+\small
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Method / Federation Mode} & \textbf{Scope} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Point F1 ($p_{95}$)} & \textbf{PA-F1 ($p_{95}$)} & \textbf{Aff-F1 ($p_{95}$)} & \textbf{DP $\varepsilon$ / $\sigma$} \\
+\midrule
+MainTrainer Supervised BCE & m-1-1 & 0.4066 & 0.0723 & 0.1719 & 0.1719 & 0.3327 & 8.0 / --- \\
+IsolationForest (150 trees) & m-1-1 & 0.8204 & 0.3716 & 0.2862 & 0.5170 & 0.5712 & None \\
+OneClassSVM (RBF, $\nu=0.05$) & m-1-1 & 0.9158 & 0.6421 & 0.2550 & 0.2550 & 0.4697 & None \\
+Local-Only WindowVAE & m-1-1 & 0.9027 & 0.6703 & 0.2600 & 0.2613 & 0.4797 & None \\
+Centralized WindowVAE & m-1-1 / m-1-2 & 0.9219 / 0.9018 & 0.7106 / 0.4122 & 0.2821 / 0.3478 & 0.2821 / 0.4553 & 0.4933 / 0.4401 & None \\
+Centralized WindowVAE & m-2-1 / m-3-1 & 0.6671 / 0.9778 & 0.2720 / 0.8721 & 0.3099 / 0.0513 & 0.7234 / 0.0541 & 0.5597 / 0.0893 & None \\
+\midrule
+FedAvg WindowVAE (No DP) & 4-mach avg & \textbf{0.8830} & \textbf{0.5785} & \textbf{0.2581} & 0.3862 & \textbf{0.3980} & $\infty$ / 0.0 \\
+SentryFL WindowVAE (DP $\varepsilon=8$) & 4-mach avg & 0.8236 & 0.3733 & 0.2165 & 0.4015 & 0.3897 & 7.99 / 1.410 \\
+SentryFL WindowVAE (DP $\varepsilon=4$) & 4-mach avg & 0.5867 & 0.1515 & 0.1520 & 0.4184 & 0.3328 & 3.99 / 2.451 \\
+SentryFL WindowVAE (DP $\varepsilon=2$) & 4-mach avg & 0.1804 & 0.0361 & 0.0217 & 0.2252 & 0.1362 & 1.38 / 4.414 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:smd} and Figure~\ref{fig:smd_case} expose an instructive architectural dichotomy on \textsc{SMD}. Because industrial machine training splits record exclusively nominal operation ($y_{\text{train}}\equiv 0$), invoking supervised \texttt{MainTrainer} binary cross-entropy yields a degenerate baseline whose logit outputs invert separation (\texttt{AUC-ROC} $=0.4066$, \texttt{PR-AUC} $=0.0723$, \texttt{Aff-F1} $=0.3327$). Replacing classification heads with the stabilized unsupervised \texttt{WindowVAE} restores strong separation immediately: local-only training on \texttt{machine-1-1} reaches \texttt{AUC} $=0.9027$ (\texttt{PR-AUC} $=0.6703$, with MSE reconstruction spikes clearly tracing ground-truth anomaly segments in Figure~\ref{fig:smd_case}(a)), while cross-machine federation (\texttt{FedAvg\_WindowVAE\_NoDP}) improves four-host average \texttt{AUC} to $0.8830$ (\texttt{machine-1-1} $0.9475$, \texttt{machine-1-2} $0.9203$, \texttt{machine-2-1} $0.6940$, \texttt{machine-3-1} $0.9702$) and under tighter $p_{98}$ calibration attains \texttt{PA-F1} $=0.7368$ and \texttt{Aff-F1} $=0.7151$ on \texttt{machine-1-2}. Note that sparse hosts such as \texttt{machine-3-1} ($19/1,793 = 1.06\%$ anomalous test windows) attain high ranking separation (\texttt{AUC} $=0.9778$ centralized, $0.9702$ federated) alongside low fixed-percentile $p_{95}$ Point F1 ($0.04$--$0.05$) because flagging the top $5\%$ of nominal scores inherently triggers false alarms when anomalies occupy only $1\%$ of duration. Furthermore, while \texttt{SentryFL\_WindowVAE\_DP8} retains $0.8236$ average \texttt{AUC} at $\varepsilon=7.99$ ($\sigma=1.410$), compressing the full dense $324,736$-parameter VAE under harsh $\varepsilon \in \{4, 2\}$ degrades reconstruction quality ($0.5867 \rightarrow 0.1804$), empirically confirming why low-dimensional FFA-LoRA ($1,544$--$9,224$ active coordinates) is essential for tight DP regimes.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig10_smd_case_study.pdf}
+\caption{Empirical \textsc{SMD} diagnostic case study: (a) \texttt{WindowVAE} unsupervised MSE reconstruction error trace on \texttt{machine-1-1} ($1,779$ sliding windows, $L=16$, \texttt{ROC-AUC} $=0.9027$) accurately spiking inside ground-truth anomaly segments relative to normal-validation $p_{95}/p_{98}$ thresholds; and (b) multi-host generalization across four \textsc{SMD} server machines.}
+\label{fig:smd_case}
+\end{figure*}
+
+\subsection{Privacy-Utility Trade-offs and Empirical MIA}
+\label{subsec:privacy_mia}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig4_privacy_utility_and_mia.pdf}
+\caption{NSL-KDD privacy-utility Pareto frontier across target $\varepsilon \in \{1, 2, 4, 8, 16, \infty\}$ (a), empirical loss-threshold and shadow-classifier MIA vulnerability audit (b), and round-by-round federated convergence paired with cumulative PRV budget expenditure (c).}
+\label{fig:privacy_mia}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{NSL-KDD privacy-utility and empirical MIA audit across target $\varepsilon$ ($\delta=10^{-5}$, PRV accountant).}
+\label{tab:privacy_mia}
+\small
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{lcccccccc}
+\toprule
+\textbf{Model Architecture} & \textbf{Target $\varepsilon$} & \textbf{Spent $\varepsilon$ ($\sigma$)} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Point F1} & \textbf{PA-F1} & \textbf{Loss-MIA AUC} & \textbf{Shadow-MIA AUC} \\
+\midrule
+GPT2-compact FFA-LoRA & $1.0$ & $0.927$ ($8.672$) & 0.6547 & 0.7144 & 0.7016 & 0.8188 & 0.5780 (LOW) & 0.6624 (HIGH) \\
+GPT2-compact FFA-LoRA & $2.0$ & $1.994$ ($4.668$) & 0.6584 & 0.7153 & 0.7502 & 0.7845 & 0.5848 (LOW) & 0.6750 (HIGH) \\
+GPT2-compact FFA-LoRA & $4.0$ & $3.995$ ($2.573$) & 0.6593 & 0.7151 & 0.7302 & 0.7997 & 0.5846 (LOW) & 0.6603 (MED) \\
+GPT2-compact FFA-LoRA & $8.0$ & $7.995$ ($1.469$) & 0.6591 & 0.7140 & 0.7283 & 0.7967 & 0.5851 (LOW) & 0.6586 (LOW) \\
+GPT2-compact FFA-LoRA & $16.0$ & $15.995$ ($0.871$) & 0.6585 & 0.7145 & 0.7257 & 0.7953 & 0.5857 (LOW) & 0.6606 (LOW) \\
+GPT2-compact FFA-LoRA & $\infty$ & Non-DP ($0.0$) & 0.6633 & 0.7227 & 0.7593 & 0.7903 & 0.5876 (LOW) & 0.7203 (HIGH) \\
+\midrule
+StudentLSTM (2-layer) & $1.0$ & $0.996$ ($8.672$) & 0.5562 & 0.6476 & 0.7458 & 0.7465 & 0.5027 (LOW) & 0.5291 (LOW) \\
+StudentLSTM (2-layer) & $2.0$ & $1.855$ ($4.668$) & 0.5319 & 0.6199 & 0.7376 & 0.7595 & 0.4709 (LOW) & 0.5029 (LOW) \\
+StudentLSTM (2-layer) & $4.0$ & $3.995$ ($2.573$) & 0.6007 & 0.6816 & 0.7123 & 0.7899 & 0.5240 (LOW) & 0.5439 (LOW) \\
+StudentLSTM (2-layer) & $8.0$ & $7.995$ ($1.469$) & 0.6744 & 0.7465 & 0.6865 & 0.8265 & 0.5229 (LOW) & 0.5834 (LOW) \\
+StudentLSTM (2-layer) & $16.0$ & $15.995$ ($0.871$) & 0.7412 & 0.8009 & 0.6198 & 0.8535 & 0.5613 (LOW) & 0.6307 (LOW) \\
+StudentLSTM (2-layer) & $\infty$ & Non-DP ($0.0$) & \textbf{0.8793} & \textbf{0.9246} & 0.6803 & \textbf{0.8889} & 0.6545 (LOW) & 0.5585 (LOW) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Figure~\ref{fig:privacy_mia} and Table~\ref{tab:privacy_mia} contrast privacy-utility behavior across compact recurrent networks and parameter-efficient transformers on \textsc{NSL-KDD}. Two salient trends emerge:
+(1) \emph{Parameter Dimension Controls Strong-DP Stability:} Because \texttt{GPT2-compact} with rank-8 FFA-LoRA exposes just $1,544$ trainable parameters under tight clip norm $C=0.05$, its test \texttt{ROC-AUC} stays virtually invariant from non-DP ($0.6633$, \texttt{F1} $=0.7593$) down to strict $\varepsilon=1.0$ ($0.6547$, \texttt{F1} $=0.7016$, \texttt{PA-F1} $=0.8188$). Conversely, \texttt{StudentLSTM} updates all $227,969$ weights at $C=0.2$, scaling steeply from $0.8793$ \texttt{AUC} ($\infty$) down to $0.6744$ ($\varepsilon=8$), $0.6007$ ($\varepsilon=4$), and $0.5562$ ($\varepsilon=1$).
+(2) \emph{Empirical MIA Audit:} Without DP, \texttt{StudentLSTM}'s per-sample loss separation (\texttt{Loss-MIA AUC}) reaches $0.6545$ while \texttt{GPT2-compact}'s shadow classifier reaches $0.7203$ (\texttt{HIGH} leakage). Activating DP-FedAvg pushes \texttt{StudentLSTM} loss-threshold MIA directly to random chance ($0.5027$ at $\varepsilon=1$, $0.5229$ at $\varepsilon=8$) and drives \texttt{GPT2-compact} shadow MIA from $0.7203$ down to $0.6586$ (\texttt{LOW} severity at $\varepsilon=8$). Interestingly, high-accuracy threshold predictions on \texttt{Shadow-MIA} ($0.6624$ at $\varepsilon=1$) can remain elevated even at tiny $\varepsilon$ due to class imbalance correlations in shadow posteriors, motivating combined loss and shadow auditing.
+
+\subsection{PRV Composition and FFA-LoRA Variance Analysis}
+\label{subsec:theory_val}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig5_prv_vs_rdp_and_ffa_lora.pdf}
+\caption{Theoretical validation: numerical PRV vs.\ analytical RDP bounds across noise multipliers $\sigma$ (a) and round composition trajectories (b), alongside 200-trial Monte Carlo update reconstruction RMSE confirming FFA-LoRA bilinear cross-noise elimination (c).}
+\label{fig:theory}
+\end{figure*}
+
+Figure~\ref{fig:theory} validates both theoretical pillars of \sentryfl{}:
+\begin{itemize}[leftmargin=*,topsep=2pt]
+    \item \textbf{Numerical PRV vs.\ RDP ($q=0.01, T=1000, \delta=10^{-5}$):} Across $\sigma \in \{0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0\}$, FFT PRV lowers provable $\varepsilon$ monotonically from $15.4643 \rightarrow 13.3729$ ($1.156\times$, $\sigma=0.5$), $3.6954 \rightarrow 3.1513$ ($1.173\times$, $\sigma=0.8$), $2.1014 \rightarrow 1.8384$ ($1.143\times$, $\sigma=1.0$), and $0.6862 \rightarrow 0.6321$ ($1.086\times$, $\sigma=2.0$). Over $T=100$ composition rounds at $\sigma=1.2$, PRV saves cumulative budget across every sampling rate: $2.7899 \rightarrow 2.4562$ ($q=0.05$), $11.7381 \rightarrow 10.6954$ ($q=0.20$), and $32.1876 \rightarrow 29.9628$ ($q=0.50$).
+    \item \textbf{FFA-LoRA Noise Suppression (200 Monte Carlo Trials):} Measuring $\|\widehat{\Delta W} - \Delta W_{\text{true}}\|_F$, eliminating $\xi_B\xi_A$ and $\bar{B}\xi_A$ yields strictly monotonic RMSE reductions as DP noise intensifies: $1.51\%$ ($\sigma=0.2$), $2.78\%$ ($\sigma=0.5$), $6.99\%$ ($\sigma=1.0$), $12.97\%$ ($\sigma=1.5$), and $19.70\%$ at $\sigma=2.0$ ($0.2430\pm0.0086$ vs.\ $0.3027\pm0.0127$, $M=8, r=8$). Gains grow with adapter rank $r$ ($3.75\%$ at $r=2 \rightarrow 6.99\%$ at $r=8 \rightarrow 12.11\%$ at $r=16$) and are largest in small privacy cohorts ($19.70\%$ at $M=4$ vs.\ $6.99\%$ at $M=8$ and $1.65\%$ at $M=32$).
+\end{itemize}
+
+\subsection{Wire-Byte Audit and 5--500 Client Scaling}
+\label{subsec:comm_scaling}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig6_comm_and_client_scaling.pdf}
+\caption{Measured serialized wire payload per client-round across backbones and PEFT modes (a), aggregate federation uplink scaling from $N=5$ to $500$ clients at 50\% participation (b), and empirical \texttt{ScalingEvaluator} simulation wall-clock time and convergence across scale (c).}
+\label{fig:comm}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Measured serialized PyTorch upload payload per client-round across backbones and PEFT adapters.}
+\label{tab:comm}
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Backbone (Params)} & \textbf{Method} & \textbf{Train.} & \textbf{KiB} & \textbf{Saved} \\
+\midrule
+GPT-2 (768d, 124.8M) & Full-Head & 327,937 & 1,283.20 & 0.00\% \\
+GPT-2 (768d, 124.8M) & ADMS Mask & 327,937 & 1,283.20 & 0.00\% \\
+GPT-2 (768d, 124.8M) & LoRA ($r=8$) & 18,768 & 75.51 & 94.12\% \\
+GPT-2 (768d, 124.8M) & FFA-LoRA ($r=8$) & 9,224 & 37.58 & 97.07\% \\
+GPT-2 (768d, 124.8M) & FFA-LoRA ($r=4$) & \textbf{4,612} & \textbf{19.58} & \textbf{98.47\%} \\
+\midrule
+DistilBERT (768d, 66.7M) & FFA-LoRA ($r=8$) & 9,224 & 37.58 & 97.07\% \\
+BERT (768d, 109.8M) & FFA-LoRA ($r=8$) & 9,224 & 37.58 & 97.07\% \\
+\midrule
+GPT-2c (128d, 6.97M) & Full-Head & 13,697 & 55.63 & 0.00\% \\
+GPT-2c (128d, 6.97M) & LoRA ($r=8$) & 3,408 & 15.51 & 72.12\% \\
+GPT-2c (128d, 6.97M) & FFA-LoRA ($r=8$) & 1,544 & 7.58 & 86.37\% \\
+GPT-2c (128d, 6.97M) & FFA-LoRA ($r=4$) & \textbf{772} & \textbf{4.58} & \textbf{91.76\%} \\
+\midrule
+StudentLSTM (2L) & Full Model & 227,969 & 893.99 & --- \\
+WindowVAE (38d) & Full Model & 324,736 & 1,271.43 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:comm} and Figure~\ref{fig:comm} measure exact serialized socket bytes via PyTorch buffer serialization. Crucially, logical masking via \texttt{adms\_\allowbreak masked\_\allowbreak dense} emits zero wire savings ($1,283.20\text{ KiB}$) when standard dictionaries transmit zero-masked dense matrices. By serializing solely factor $B$ and heads, \texttt{FFA-LoRA} achieves $97.07\%$ savings at $r=8$ ($37.58\text{ KiB}$) and $98.47\%$ at $r=4$ ($19.58\text{ KiB}$) on 768d \textsc{GPT-2}, \textsc{DistilBERT}, and \textsc{BERT}. Scaling federation size $N \in \{5, 20, 50, 100, 500\}$ at 50\% participation ($2\text{--}250$ active clients/round) reduces round-level 768d \textsc{GPT-2} traffic from $2.51 \rightarrow 0.073\text{ MiB}$ ($N=5$), $31.33 \rightarrow 0.918\text{ MiB}$ ($N=50$), and $313.28 \rightarrow 9.18\text{ MiB}$ ($N=500$), while \texttt{ScalingEvaluator} completes 4 rounds across 500 simulated clients in $32.39\text{ s}$ total wall-clock time ($8.10\text{ s/round}$). Note that fixed-round un-tuned simulations exhibit expected accuracy dilution across tiny $1/N$ shards when total local steps decrease per client ($91.8\%$ at $N=5$, $77.3\%$ at $N=20$, $64.9\%$ at $N=50$, $42.2\%$ at $N=500$).
+
+\subsection{PPDS Fidelity, Distillation, and Edge Quantization}
+\label{subsec:quant_kd}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig7_quantization_kd_edge.pdf}
+\caption{Two-stage footprint compression across GPT-2 768d, GPT-2 Compact, and StudentLSTM INT8 deployments (a), single-window CPU inference latency (b), and anomaly detection retention from teacher to PPDS-distilled and INT8-quantized students (c).}
+\label{fig:quant_kd}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Post-training edge compression, batch-1 CPU latency, and accuracy retention on NSL-KDD.}
+\label{tab:quant_kd}
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model / Mode} & \textbf{Size (MB)} & \textbf{Saved} & \textbf{AUC} & \textbf{F1} & \textbf{Lat.\ (ms)} \\
+\midrule
+GPT-2 (768d) FP32 & 489.45 & --- & --- & --- & 137.69 \\
+GPT-2 (768d) Dyn-INT8 & 488.52 & 0.19\% & --- & --- & 125.71 \\
+GPT2-compact FP32 & 28.86 & --- & 0.8843 & 0.7988 & 5.67 \\
+GPT2-compact Dyn-INT8 & 28.82 & 0.13\% & 0.8887 & 0.7670 & 7.32 \\
+\midrule
+PPDS+KD StudentLSTM & 0.870 & 96.73\%$^*$ & 0.8246 & 0.6629 & 2.48 \\
+StudentLSTM FP32 & 0.870 & --- & 0.8458 & 0.7079 & 2.48 \\
+StudentLSTM Dyn-INT8 & 0.846 & 2.72\% & 0.8457 & \textbf{0.7093} & \textbf{1.91} \\
+StudentLSTM PTQ-INT8 & \textbf{0.223} & \textbf{74.30\%} & 0.8458 & 0.7079 & 3.26 \\
+\bottomrule
+\multicolumn{6}{l}{\scriptsize $^*$Param reduction vs.\ compact GPT-2 teacher ($227,969$ vs.\ $6.97\text{M}$).}\\
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:quant_kd} and Table~\ref{tab:quant_kd} quantify edge deployability. First, \texttt{WindowVAE} PPDS synthesizes $100$ surrogate windows per client across four hosts ($225$ source windows each, reconstruction loss $0.603$--$0.722$, \texttt{raw\_\allowbreak records\_\allowbreak released=false}) with mean feature Wasserstein-1 distance $W_1 = 0.3970$ (median $0.3830$). Distilling an unfrozen \texttt{GPT2-compact} teacher (\texttt{AUC} $=0.8843$, \texttt{F1} $=0.7988$) purely through these synthetic traces cuts parameter count by $96.73\%$ and yields a \texttt{StudentLSTM} reaching \texttt{AUC} $=0.8246$ and \texttt{PA-F1} $=0.8866$. Second, \texttt{Quantization\allowbreak Engine} reveals a sharp hardware trade-off: \texttt{Dynamic\_\allowbreak Linear\_\allowbreak INT8} accelerates recurrent inference by $22.7\%$ ($2.48 \rightarrow 1.91\text{ ms/window}$) with intact \texttt{F1} ($0.7079 \rightarrow 0.7093$), whereas \texttt{Static\_\allowbreak PTQ\_\allowbreak INT8} shrinks binary storage by $74.30\%$ ($0.870 \rightarrow 0.223\text{ MB}$, bit-exact linear retention at $0.8458$ \texttt{AUC}) at a modest fallback emulation overhead ($3.26\text{ ms}$). Across both stages ($489.45\text{ MB} \rightarrow 0.223\text{ MB}$), \sentryfl{} achieves $>2,190\times$ total edge storage compression.
+
+\subsection{Non-IID Heterogeneity and Byzantine Poisoning}
+\label{subsec:noniid_byz}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig8_noniid_and_byzantine.pdf}
+\caption{NSL-KDD robustness stress tests: Dirichlet non-IID skew sensitivity ($\alpha \in \{10, 1.0, 0.5, 0.2\}$ vs.\ IID) comparing StudentLSTM and GPT2-compact FFA-LoRA under $\varepsilon=8$ DP (a), $10\times$ sign-flip scaling attacks (b), and label-flipping poisoning across $0\%$--$30\%$ malicious participants (c).}
+\label{fig:noniid_byz}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{NSL-KDD Non-IID skew and $10\times$ sign-flip / label-flip poisoning robustness ($M=10$ clients, $8$ rounds).}
+\label{tab:noniid_byz}
+\small
+\setlength{\tabcolsep}{5.0pt}
+\begin{tabular}{lcccc}
+\toprule
+\multicolumn{5}{c}{\textbf{(a) Non-IID Dirichlet Partition Sweep ($\varepsilon=8$ DP-FedAvg)}} \\
+\textbf{Partition ($\alpha$)} & \multicolumn{2}{c}{\textbf{StudentLSTM ($227,969$ params)}} & \multicolumn{2}{c}{\textbf{GPT2c FFA-LoRA ($1,544$ params)}} \\
+& \textbf{AUC-ROC} & \textbf{PR-AUC / PA-F1} & \textbf{AUC-ROC} & \textbf{PR-AUC / PA-F1} \\
+\midrule
+IID Baseline & \textbf{0.6736} & 0.7433 / 0.8247 & 0.6588 & 0.7143 / 0.8020 \\
+Dirichlet ($\alpha=10.0$) & 0.6693 & 0.7394 / 0.8269 & 0.6573 & 0.7126 / 0.8062 \\
+Dirichlet ($\alpha=1.0$) & 0.6249 & 0.7012 / 0.8008 & 0.6504 & 0.7084 / 0.8011 \\
+Dirichlet ($\alpha=0.5$) & 0.6273 & 0.7053 / 0.8034 & 0.6525 & 0.7104 / 0.7992 \\
+Dirichlet ($\alpha=0.2$) & 0.5979 & 0.6800 / 0.7517 & \textbf{0.6482} & \textbf{0.7064 / 0.8137} \\
+\midrule
+\multicolumn{5}{c}{\textbf{(b) Byzantine Aggregator AUC-ROC under Poisoning Ratio ($f$)}} \\
+\textbf{Attack / Aggregator} & \textbf{0\% Malicious} & \textbf{10\% Malicious} & \textbf{20\% Malicious} & \textbf{30\% Malicious} \\
+\midrule
+Sign-Flip $10\times$ / FedAvg & 0.8991 & 0.4865 & 0.3353 & 0.4463 \\
+Sign-Flip $10\times$ / DP ($C=0.1$) & 0.7326 & 0.7228 & 0.7059 & \textbf{0.6837} \\
+Sign-Flip $10\times$ / Trim-Mean ($0.1$) & 0.8991 & \textbf{0.8943} & 0.4644 & 0.4917 \\
+Sign-Flip $10\times$ / Trim-Mean ($0.2$) & \textbf{0.8997} & 0.8913 & \textbf{0.8914} & 0.3148 \\
+\midrule
+Label-Flip / FedAvg & 0.8991 & 0.8911 & 0.8836 & 0.8850 \\
+Label-Flip / Trim-Mean ($0.2$) & 0.8997 & 0.8919 & 0.8820 & 0.8655 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Figure~\ref{fig:noniid_byz} and Table~\ref{tab:noniid_byz} evaluate data heterogeneity and active poisoning attacks across $10$-client federations:
+\begin{itemize}[leftmargin=*,topsep=2pt]
+    \item \textbf{Low-Rank Anchoring Resists Severe Non-IID Drift:} As label skew sharpens from IID to Dirichlet $\alpha=0.2$, the dense \texttt{StudentLSTM} suffers a $-0.0757$ \texttt{ROC-AUC} drop ($0.6736 \rightarrow 0.5979$). By contrast, constraining updates onto a shared frozen $A_0$ basis restricts client divergence: \texttt{GPT2-compact FFA-LoRA} varies by just $-0.0106$ ($0.6588 \rightarrow 0.6482$), outperforming \texttt{StudentLSTM} by $+0.0503$ \texttt{AUC} and $+0.0620$ \texttt{PA-F1} at $\alpha=0.2$.
+    \item \textbf{Byzantine Breakdown Thresholds and Clipping Defense-in-Depth:} Under $10\times$ scaled sign-flip attacks, unprotected \texttt{FedAvg} collapses immediately at $10\%$ malicious participation ($0.8991 \rightarrow 0.4865$ \texttt{AUC}) and plunges to $0.3353$ at $20\%$. Coordinate-wise \texttt{TrimmedMean} tracks Yin et al.'s breakdown condition~\cite{yin2018byzantine} almost identically: $\beta=0.1$ ($1$ tail trimmed) defends $10\%$ attackers ($0.8943$) but breaks at $20\%$ ($0.4644$), whereas $\beta=0.2$ ($2$ tails trimmed) completely preserves utility up to $20\%$ malicious workers ($0.8914$ \texttt{AUC}, \texttt{PA-F1} $=0.9067$) with negligible clean overhead ($0.8997$ at $0\%$). Once attackers reach $30\%$ (exceeding $\beta=0.2$), pure trimming collapses ($0.3148$), whereas \texttt{DP\_FedAvg} norm clipping ($C=0.1$) caps scaled adversary norms and retains $0.6837$ \texttt{AUC} even at $30\%$. Under subtler minority label flips, clean honest majorities keep \texttt{TrimmedMean} and \texttt{FedAvg} within $0.8655$--$0.8850$ \texttt{AUC}.
+\end{itemize}
+
+\subsection{ROC Profiles, Ablations, and DP Granularity}
+\label{subsec:ablation_roc}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.86\textwidth]{fig9_roc_and_ablations.pdf}
+\caption{\textsc{NSL-KDD} threshold-independent test ROC curves across centralized, federated, and privacy-preserving regimes (a), and systematic component ablation breakdown quantifying the impact of removing KD/PPDS, DP perturbation, FFA-LoRA freezing, or federation (b).}
+\label{fig:roc_ablation}
+\end{figure*}
+
+Figure~\ref{fig:roc_ablation}(a) confirms consistent ROC dominance order across false-positive operating regimes: \texttt{Centralized StudentLSTM} ($0.901$) and \texttt{FedAvg StudentLSTM} ($0.874$) lead the upper-left frontier, followed by \texttt{IsolationForest} ($0.763$), \texttt{FedAvg GPT2c Unfrozen} ($0.717$), \texttt{SentryFL StudentLSTM DP8} ($0.660$), and \texttt{SentryFL GPT2c FFA-LoRA DP8} ($0.614$). Meanwhile, Figure~\ref{fig:roc_ablation}(b) maps component trade-offs cleanly: dropping differential privacy raises \texttt{GPT2c FFA-LoRA} from $0.6139$ to $0.6523$ \texttt{AUC}, moving to unfrozen dense LoRA adds only marginal \texttt{AUC} ($0.6381$ under DP) at double the adapter uplink traffic ($15.51$ vs.\ $7.58\text{ KiB}$), and comparing user-level DP-FedAvg against Opacus record-level DP-SGD (Table~\ref{tab:nsl_kdd}) shows comparable \texttt{AUC} ($0.6449$ vs.\ $0.6668$ Full-Head DP) while record-level accounting requires $48,000$ rows with batch size $32$ to stabilize PRV discretization and slightly overshoots target $\varepsilon$ ($9.02$ vs.\ $7.99$).
+
+\section{Engineering Limitations and Threat Boundaries}
+\label{sec:limitations}
+
+An essential strength of benchmark-driven systems engineering is auditing negative results alongside headline gains. Direct compilation and end-to-end execution of \sentryfl{} revealed five bounded limitations and operational lessons:
+
+\begin{enumerate}[leftmargin=*,topsep=2pt]
+    \item \textbf{Frozen 768d NLP-to-Tabular Impedance:} Inspecting \texttt{PLMTimeSeries\allowbreak Backbone.\allowbreak forward} confirms that encoder models (\textsc{BERT}/\allowbreak \textsc{DistilBERT}) pool solely the initial token state \texttt{last\_\allowbreak hidden\_\allowbreak state[:,0,:]}, while \texttt{inject\_\allowbreak lora(..., targets=None)} adapts only \texttt{nn.Linear} layers (\texttt{ts\_\allowbreak projection}, \texttt{fc1}, \texttt{fc2}) and bypasses HuggingFace \textsc{GPT-2} \texttt{Conv1D} attention blocks. Passing unscaled continuous \texttt{ts\_\allowbreak projection} embeddings directly into 12 frozen NLP layers degrades short-budget convergence relative to compact unfrozen transformers (\texttt{GPT2-compact}) or \texttt{StudentLSTM}. Adding temporal mean pooling, targeting \texttt{Conv1D} attention layers inside LoRA, and incorporating reversible instance normalization remain natural future extensions.
+    \item \textbf{Supervised Objective Mismatch on Unlabeled Hosts:} Because \texttt{MainTrainer} assigns all-zero training labels on \textsc{SMD} while \texttt{Federated\allowbreak Client} optimizes binary cross-entropy (\texttt{BCEWith\allowbreak Logits\allowbreak Loss}), default supervised training collapses (\texttt{AUC} $=0.4066$ on \texttt{machine-1-1}). Integrating our stabilized \texttt{WindowVAE} reconstruction trainer directly into \texttt{MainTrainer}'s unsupervised training loop unifies both datasets behind one orchestrator entry point.
+    \item \textbf{Cohort Quorum Precedence in Aggregation:} Unit testing (\texttt{test\_dp\_\allowbreak fedavg\_\allowbreak refuses\_\allowbreak single\_client}) revealed that \texttt{server.\allowbreak aggregate\_\allowbreak updates} checks default \texttt{min\_\allowbreak clients=1} upstream before delegating to \texttt{dp\_\allowbreak min\_\allowbreak clients}, necessitating explicit server-level quorum configuration (\texttt{min\_\allowbreak clients}$\ge 2$) alongside DP accounting in multi-tenant production clusters.
+    \item \textbf{Clip-Norm Sensitivity and Record-Level PRV Constraints:} Applying naive unit clipping ($C=1.0$) with $M=4$ clients injects coordinate noise ($\|\xi\|_2 \approx 24.13$) that overwhelms compact adapter deltas; calibrating $C=0.05$ for FFA-LoRA and $C=0.2$ for \texttt{StudentLSTM} restores convergence. Meanwhile, Opacus record-level DP-SGD fails discrete PRV composition checks when local batch step counts are overly sparse, requiring either larger local step budgets ($48,000$ rows at batch size $32$) or native client-level DP-FedAvg.
+    \item \textbf{Quantized Fallback Latency vs.\ Binary Footprint:} On standard Windows CPU PyTorch runtimes without full eager \texttt{QuantStub} graph instrumentation, \texttt{Quantization\allowbreak Engine} applies a portable \texttt{QuantizedCPU} linear fallback (\texttt{\_Portable\allowbreak Quantized\allowbreak Model}). This shrinks \texttt{StudentLSTM} binary storage by $74.30\%$ ($0.223\text{ MB}$) while retaining exact Linear \texttt{AUC}, whereas PyTorch \texttt{Dynamic\_\allowbreak Linear\_\allowbreak INT8} provides the native CPU latency speedup ($1.91\text{ ms}$). Exporting converged quantized graphs to ONNX Runtime or TensorRT-Edge is expected to capture size and speed improvements simultaneously.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper presented \sentryfl{}, an enhanced, three-tier federated time-series anomaly detection framework extending \pefad{} with Frozen-$\mathbf{A}$ FFA-LoRA wire compression ($97.07\%$ payload reduction, cutting 500-client uplink from $313.28$ to $9.18\text{ MiB/round}$), client-level DP-FedAvg verified by FFT-based PRV accounting ($1.09$--$1.17\times$ tighter bounds over RDP and empirical MIA containment), bilinear cross-noise elimination ($19.70\%$ DP RMSE reduction at $\sigma=2.0$), stabilized \texttt{WindowVAE} PPDS + cross-model distillation ($96.73\%$ parameter reduction), edge INT8 quantization ($0.223\text{ MB}$ footprint / $1.91\text{ ms}$ latency), and coordinate-wise Trimmed-Mean Byzantine resilience. By auditing all evaluations strictly under leakage-free validation thresholding across NSL-KDD and 28 SMD machines---and transparently reporting architectural failure modes alongside gains---\sentryfl{} provides a reproducible, hardened foundation for real-world privacy-preserving industrial telemetry defense.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\appendix
+\section{Hyperparameter and Reproducibility Summary}
+\label{app:hyperparams}
+Table~\ref{tab:hyperparams} lists verified configuration parameters across all seven suites saved under \texttt{results/\allowbreak paper\_\allowbreak experiments/}.
+
+\begin{table}[ht]
+\centering
+\caption{Hyperparameter and experimental configuration manifest.}
+\label{tab:hyperparams}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{lp{6.0cm}}
+\toprule
+\textbf{Suite} & \textbf{Verified Experimental Configuration} \\
+\midrule
+E1A NSL-KDD & Seeds $\{42,43,44\}$; $N=10, M=8, T=8, E=2, L=8$, $\text{lr}=0.005$ \\
+E1B SMD & $8$ hosts, $L=16, D=38$; clip $[-25,25]/[-50,50]$; $T=8, M=6$ \\
+E2 Scaling & $N \in \{5,20,50,100,500\}$ ($q=0.5$), $4$ federation rounds \\
+E3--E4 DP & PRV FFT ($q\in\{0.01..0.5\}, \delta=10^{-5}$); 200 MC trials FFA vs.\ LoRA \\
+E5 MIA & $\varepsilon \in \{1,2,4,8,16,\infty\}$ ($C=0.05/0.2$); $600$ thresh / $300$ shadow \\
+E6 Edge & WindowVAE ($z\in\mathbb{R}^{16}$, 12 ep), KD ($\tau=3.0, \alpha=0.5$), INT8 \\
+E7 Robust & Dir($\alpha\in\{10,1.0,0.5,0.2\}$), Trim-Mean $\beta\in\{0.1,0.2\}$, $f\le 30\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

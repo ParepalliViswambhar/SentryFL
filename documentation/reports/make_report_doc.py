@@ -1,4 +1,5 @@
 import docx
+from pathlib import Path
 from docx.shared import Inches, Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
@@ -1163,8 +1164,9 @@ def main():
         r_tt.font.bold = True
         bp.add_run(tech_desc)
         
-    doc.save("C:/Users/LENOVO/kmit/SentryFL/SentryFL_Project_Stage_1_Report.docx")
-    print("Successfully generated SentryFL_Project_Stage_1_Report.docx")
+    out_path = Path(__file__).resolve().parent / "SentryFL_Project_Stage_1_Report.docx"
+    doc.save(str(out_path))
+    print(f"Successfully generated {out_path}")
 
 if __name__ == "__main__":
     main()

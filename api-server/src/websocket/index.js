@@ -6,14 +6,12 @@
 const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const { getExperiment } = require('../services/experimentService');
+const { getCorsOptions } = require('../utils/cors');
 
 class WebSocketServer {
   constructor(httpServer) {
     this.io = new Server(httpServer, {
-      cors: {
-        origin: process.env.CORS_ORIGIN || 'http://localhost:3001',
-        credentials: true,
-      },
+      cors: getCorsOptions(),
       pingTimeout: parseInt(process.env.WS_HEARTBEAT_TIMEOUT) || 5000,
       pingInterval: parseInt(process.env.WS_HEARTBEAT_INTERVAL) || 30000,
       // Enable permessage-deflate compression (Requirement 37.9)
@@ -154,7 +152,11 @@ class WebSocketServer {
         loss: data.loss,
         accuracy: data.accuracy,
         gradientNorm: data.gradientNorm,
-        clientsParticipated: data.clientsParticipated,
+        clientsParticipated: data.clientsParticipated ?? data.num_clients,
+        num_clients: data.num_clients,
+        client_metrics: data.client_metrics,
+        client_loss: data.client_loss,
+        client_ledger: data.client_ledger,
       },
     };
 

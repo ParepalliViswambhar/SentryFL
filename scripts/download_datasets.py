@@ -358,8 +358,8 @@ Examples:
     # Print summary
     logger.info("\nNext steps:")
     logger.info("  1. Verify datasets: python scripts/download_datasets.py --verify-only")
-    logger.info("  2. Run preprocessing: python -m sentryfl.data.test_preprocessor")
-    logger.info("  3. Start training: python scripts/reproduce_experiments.py")
+    logger.info("  2. Run preprocessing tests: pytest tests/sentryfl/data/test_preprocessor.py")
+    logger.info("  3. Start training: python documentation/scripts/reproduce_experiments.py")
     
     sys.exit(0 if success else 1)
 

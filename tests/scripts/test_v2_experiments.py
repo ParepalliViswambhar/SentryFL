@@ -3,9 +3,9 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.run_v2_experiments import experiment_e3, experiment_e4
+from documentation.scripts.run_v2_experiments import experiment_e3, experiment_e4
 
 
 def test_e4_prv_tighter_than_rdp():

@@ -556,7 +556,7 @@ PerformanceOptimizer(
 Run the test suite:
 
 ```bash
-pytest sentryfl/optimization/test_performance_optimizer.py -v
+pytest tests/sentryfl/optimization/test_performance_optimizer.py -v
 ```
 
 Test coverage:

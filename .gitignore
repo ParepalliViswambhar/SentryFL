@@ -57,6 +57,7 @@ dmypy.json
 .env.*.local
 .kiro
 # Data files
+data/
 data/raw/
 data/processed/
 datasets/
@@ -90,9 +91,10 @@ Thumbs.db
 
 # Experiment results
 experiments/
+.runtime_state/
 results/
 outputs/
-figures/
+/figures/
 
 # Documentation
 docs/_build/

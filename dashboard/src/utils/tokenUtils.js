@@ -93,3 +93,16 @@ export const getUserFromToken = (token) => {
     role: payload.role,
   };
 };
+
+/**
+ * Resolve effective role from Redux user or JWT stored in localStorage.
+ * Prevents clients from flashing Admin navigation during initial verifyToken load.
+ */
+export const getEffectiveRole = (user) => {
+  if (user?.role) return user.role;
+  const tok = typeof localStorage !== 'undefined' ? localStorage.getItem('authToken') : null;
+  if (tok && tok.split('.').length === 3) {
+    return decodeToken(tok)?.role || null;
+  }
+  return null;
+};

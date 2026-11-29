@@ -346,7 +346,7 @@ print(f"Generated {len(vector_files)} publication-ready figures")
 Run tests with:
 
 ```bash
-pytest sentryfl/visualization/test_visualization_dashboard.py -v
+pytest tests/sentryfl/visualization/test_visualization_dashboard.py -v
 ```
 
 Run demonstration:

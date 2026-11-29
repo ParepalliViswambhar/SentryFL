@@ -54,6 +54,7 @@ import { ColorModeToggle } from '../theme/ColorModeContext';
 import { ConnectionPill, LiveDot } from './ui';
 import { selectActiveExperiments } from '../store/slices/experimentsSlice';
 import { progressOf, roundsOf, statusMeta } from '../utils/status';
+import { getEffectiveRole } from '../utils/tokenUtils';
 import useLiveExperiments from '../hooks/useLiveExperiments';
 
 const drawerWidth = 264;
@@ -133,7 +134,8 @@ const Layout = () => {
   };
 
   const pageTitle = useMemo(() => titleFor(location.pathname), [location.pathname]);
-  const isAdminView = !currentUser || currentUser.role === 'admin';
+  const effectiveRole = getEffectiveRole(currentUser);
+  const isAdminView = effectiveRole === 'admin' || !effectiveRole;
   const runningCount = isAdminView ? activeExperiments.filter((exp) => exp.status === 'running').length : 0;
   const navItems = isAdminView ? ADMIN_NAV_ITEMS : CLIENT_NAV_ITEMS;
 

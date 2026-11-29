@@ -15,6 +15,7 @@ const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const WebSocketServer = require('./websocket');
 const db = require('./db/connection');
 const { seedDefaultAdmin } = require('./services/userService');
+const { getCorsOptions } = require('./utils/cors');
 
 const app = express();
 // Trust the immediate reverse proxy (nginx) so rate limiting tracks real client IPs via X-Forwarded-For.
@@ -36,12 +37,7 @@ const limiter = rateLimit({
 
 // Middleware
 app.use(helmet()); // Security headers
-app.use(
-  cors({
-    origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
-    credentials: true,
-  })
-);
+app.use(cors(getCorsOptions()));
 app.use(morgan(process.env.LOG_FORMAT || 'combined')); // Request logging
 app.use(express.json({ limit: '100mb' })); // JSON body parser with increased limit for model updates
 app.use(express.urlencoded({ extended: true, limit: '100mb' })); // URL-encoded body parser

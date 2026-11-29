@@ -23,7 +23,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from .performance_optimizer import PerformanceOptimizer
+from sentryfl.optimization.performance_optimizer import PerformanceOptimizer
 
 
 class SimpleModel(nn.Module):

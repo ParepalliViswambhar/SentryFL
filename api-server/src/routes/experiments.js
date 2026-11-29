@@ -20,12 +20,82 @@ const {
   deleteExperiment: deletePersistedExperiment,
 } = require('../services/experimentService');
 const {
+  saveMetricRecord,
+  getMetricRecords,
+  deleteExperimentMetrics,
+} = require('../services/metricsPersistenceService');
+const {
   experimentConfigSchema,
   experimentIdSchema,
   experimentQuerySchema,
   metricsQuerySchema,
 } = require('../schemas/experiments');
 const { buildClientScript } = require('../utils/clientScriptTemplate');
+
+const isTestEnv = () => process.env.NODE_ENV === 'test';
+
+function invalidateExperimentListAndMetricCaches(id) {
+  const keys = experimentCache.keys();
+  keys.forEach((key) => {
+    if (
+      key.startsWith('experiments:list:') ||
+      key.startsWith('experiments:federated:') ||
+      (id && key.startsWith(`metrics:${id}:`))
+    ) {
+      experimentCache.del(key);
+    }
+  });
+}
+
+async function resolveExperimentForAuth(id) {
+  const cacheKey = `experiment:${id}`;
+  let experiment = experimentCache.get(cacheKey);
+  if (!experiment && !isTestEnv()) {
+    experiment = await getPersistedExperiment(id);
+  }
+  if (experiment) {
+    return { experiment, fromPython: false };
+  }
+  try {
+    const response = await axiosClient.get(`/train/${id}/status`);
+    experiment = { experiment_id: id, ...response.data };
+    experimentCache.set(cacheKey, experiment, 0);
+    return { experiment, fromPython: true };
+  } catch (error) {
+    if (error.response && error.response.status === 404) {
+      throw new AppError('Experiment not found', 404, { experiment_id: id });
+    }
+    throw error;
+  }
+}
+
+async function persistLatestMetricsSnapshot(id) {
+  if (isTestEnv()) return;
+  try {
+    const [trainRes, privRes, commRes] = await Promise.all([
+      axiosClient.get(`/train/${id}/metrics/training`, { params: { limit: 100, offset: 0 } }),
+      axiosClient.get(`/train/${id}/metrics/privacy`, { params: { limit: 100, offset: 0 } }),
+      axiosClient.get(`/train/${id}/metrics/communication`, { params: { limit: 100, offset: 0 } }),
+    ]);
+    const persistList = async (items, category) => {
+      for (const entry of items || []) {
+        const roundNum = entry?.round_number ?? entry?.round ?? 0;
+        const rows = Array.isArray(entry?.data) && entry.data.length ? entry.data : [entry];
+        const latestRow = rows[rows.length - 1];
+        if (latestRow) {
+          await saveMetricRecord(id, roundNum, category, latestRow);
+        }
+      }
+    };
+    await Promise.all([
+      persistList(trainRes.data?.metrics, 'training'),
+      persistList(privRes.data?.metrics, 'privacy'),
+      persistList(commRes.data?.metrics, 'communication'),
+    ]);
+  } catch (err) {
+    // Non-fatal persistence sync
+  }
+}
 
 const router = express.Router();
 
@@ -179,17 +249,28 @@ router.post(
     const config = req.body;
     const user = req.user;
 
+    if (config.federation_mode === 'remote' && !isTestEnv() && user.role !== 'admin') {
+      throw new AppError(
+        'Access denied: Only administrators can create collaborative remote experiments',
+        403
+      );
+    }
+
     // Generate unique experiment ID
     const experimentId = uuidv4();
 
     // Build callback URL for Python backend to send updates
     const callbackUrl = `${process.env.API_SERVER_URL || 'http://localhost:3000'}/api/experiments/${experimentId}/callback`;
 
+    const normalizedDataset = /^nsl[-_]?kdd$/i.test(String(config.dataset || '')) ? 'NSL-KDD' : 'SMD';
+    const normalizedSplit = config.data_split === 'non_iid' ? 'non-iid' : config.data_split;
+
     try {
       // Forward request to Python Backend /train endpoint
       const response = await axiosClient.post('/train', {
         ...config,
-        dataset: config.dataset === 'nsl-kdd' ? 'NSL-KDD' : 'SMD',
+        dataset: normalizedDataset,
+        data_split: normalizedSplit,
         callback_url: callbackUrl,
       });
 
@@ -199,7 +280,11 @@ router.post(
         experiment_id: backendExperimentId,
         userId: user.userId, // Associate experiment with user (Requirement 38.3)
         username: user.username,
-        config,
+        config: {
+          ...config,
+          dataset: normalizedDataset,
+          data_split: normalizedSplit,
+        },
         status: response.data.status || 'pending',
         current_round: response.data.current_round || 0,
         total_rounds: config.num_rounds,
@@ -216,12 +301,7 @@ router.post(
       experimentCache.set(`experiment:${backendExperimentId}`, experimentData, 0);
 
       // Invalidate all list caches since we added a new experiment
-      const keys = experimentCache.keys();
-      keys.forEach((key) => {
-        if (key.startsWith('experiments:list:') || key.startsWith('experiments:federated:')) {
-          experimentCache.del(key);
-        }
-      });
+      invalidateExperimentListAndMetricCaches();
 
       // Log experiment creation to audit trail (Requirement 38.10)
       await logAction({
@@ -229,10 +309,11 @@ router.post(
         username: user.username,
         action: AuditActionType.EXPERIMENT_CREATE,
         resourceType: 'experiment',
-        resourceId: experimentId,
+        resourceId: backendExperimentId,
         metadata: {
           experimentName: config.experiment_name,
-          dataset: config.dataset_name,
+          dataset: normalizedDataset,
+          federationMode: config.federation_mode,
           numRounds: config.num_rounds,
         },
         ipAddress: req.ip,
@@ -310,38 +391,44 @@ router.get(
       let experiments = persistedExperiments;
 
       // Refresh runtime snapshots when the Python service is available. The
-      // persisted record remains the source of truth for ownership.
+      // persisted record remains the source of truth for ownership and history.
       try {
         const response = await axiosClient.get('/train', { params: { status, limit, offset } });
         const runtimeExperiments = response.data.experiments || [];
-        const runtimeById = new Map(runtimeExperiments.map((exp) => [exp.experiment_id, exp]));
         const ownedRuntime = user.role === 'admin'
           ? runtimeExperiments
           : runtimeExperiments.filter((exp) => exp.userId === user.userId);
-        if (runtimeExperiments.length > 0) {
-          const persistedById = new Map(
-            persistedExperiments.map((experiment) => [experiment.experiment_id, experiment])
-          );
-          experiments = ownedRuntime.map((runtime) => {
-            const persisted = persistedById.get(runtime.experiment_id);
-            if (!persisted) {
-              return runtime;
-            }
-            return {
+
+        const mergedById = new Map();
+        for (const persisted of persistedExperiments) {
+          mergedById.set(persisted.experiment_id, persisted);
+        }
+        for (const runtime of ownedRuntime) {
+          const persisted = mergedById.get(runtime.experiment_id);
+          if (!persisted) {
+            mergedById.set(runtime.experiment_id, runtime);
+          } else {
+            mergedById.set(runtime.experiment_id, {
               ...persisted,
               ...runtime,
               config: runtime.config || persisted.config,
               userId: persisted.userId || runtime.userId,
               username: persisted.username || runtime.username,
               created_at: persisted.created_at || runtime.created_at,
-            };
-          });
+            });
+          }
         }
-        await Promise.all(
-          experiments
-            .filter((experiment) => experiment.userId)
-            .map((experiment) => saveExperiment(experiment))
+
+        experiments = Array.from(mergedById.values()).sort(
+          (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
         );
+        if (!isTestEnv()) {
+          await Promise.all(
+            experiments
+              .filter((experiment) => experiment.userId)
+              .map((experiment) => saveExperiment(experiment))
+          );
+        }
       } catch (error) {
         console.warn('Runtime experiment refresh unavailable; returning persisted snapshots:', error.message);
       }
@@ -556,11 +643,16 @@ router.get(
     const { id } = req.params;
     const user = req.user;
 
+    const cached = experimentCache.get(`experiment:${id}`);
+    const persisted = !isTestEnv() ? await getPersistedExperiment(id) : null;
+    const baseRecord = persisted || cached;
+
     try {
       // Query Python Backend for status (always fresh, don't use cache)
       const response = await axiosClient.get(`/train/${id}/status`);
 
       const experimentData = {
+        ...(baseRecord || {}),
         experiment_id: id,
         ...response.data,
         timestamp: new Date().toISOString(),
@@ -575,6 +667,20 @@ router.get(
 
       return res.status(200).json(experimentData);
     } catch (error) {
+      if (error instanceof AppError) throw error;
+      // Fallback to persisted PostgreSQL snapshot if Python runner was restarted
+      if (error.response && error.response.status === 404 && baseRecord) {
+        if (!hasExperimentAccess(user, baseRecord)) {
+          throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
+            experiment_id: id,
+          });
+        }
+        return res.status(200).json({
+          ...baseRecord,
+          persisted_fallback: true,
+          timestamp: new Date().toISOString(),
+        });
+      }
       // Handle 404 from Python backend
       if (error.response && error.response.status === 404) {
         throw new AppError('Experiment not found', 404, { experiment_id: id });
@@ -640,20 +746,24 @@ router.delete(
     }
 
     try {
-      // Signal Python Backend to stop experiment
-      await axiosClient.delete(`/train/${id}`);
+      // Signal Python Backend to stop experiment and purge temporary runtime checkpoint
+      try {
+        await axiosClient.delete(`/train/${id}`, {
+          headers: { 'x-purge-state': 'true' },
+        });
+      } catch (pyErr) {
+        const existedInDb = !isTestEnv() && Boolean(await getPersistedExperiment(id));
+        if (!(pyErr.response?.status === 404 && existedInDb)) {
+          throw pyErr;
+        }
+      }
 
       // Invalidate cache for this experiment and list cache
       experimentCache.del(`experiment:${id}`);
       await deletePersistedExperiment(id);
+      await deleteExperimentMetrics(id);
       experimentCache.del('experiments:list');
-      // Delete all list cache variations
-      const keys = experimentCache.keys();
-      keys.forEach((key) => {
-        if (key.startsWith('experiments:list:')) {
-          experimentCache.del(key);
-        }
-      });
+      invalidateExperimentListAndMetricCaches(id);
 
       // Log experiment deletion to audit trail (Requirement 38.10)
       await logAction({
@@ -910,520 +1020,121 @@ router.post(
  * Requirements: 24.1, 24.2, 24.3, 24.8, 24.9, 24.10, 38.4
  * Requires authorization: owner or admin only
  */
+async function serveExperimentMetrics(req, res, category = null) {
+  const { id } = req.params;
+  const { metric_type, start_round, end_round, aggregation } = req.query;
+  const user = req.user;
+
+  const { experiment } = await resolveExperimentForAuth(id);
+
+  // Check authorization: owner or admin only (Requirement 38.4)
+  if (!hasExperimentAccess(user, experiment)) {
+    throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
+      experiment_id: id,
+    });
+  }
+
+  // Parse pagination parameters (support both page/page_size and limit/offset)
+  const pagination = parsePaginationParams(req.query);
+  const categoryKey = category || 'all';
+  const cacheKey = `metrics:${id}:${categoryKey}:${metric_type || 'all'}:${start_round || 0}:${end_round || 'end'}:${pagination.limit}:${pagination.offset}:${aggregation || 'none'}`;
+
+  // Check cache first (60 second TTL as per requirement 24.10)
+  const cachedData = experimentCache.get(cacheKey);
+  if (cachedData) {
+    return res.status(200).json({
+      ...cachedData,
+      cached: true,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  const backendPath = category ? `/train/${id}/metrics/${category}` : `/train/${id}/metrics`;
+  try {
+    const response = await axiosClient.get(backendPath, {
+      params: {
+        metric_type,
+        start_round,
+        end_round,
+        limit: pagination.limit,
+        offset: pagination.offset,
+      },
+    });
+
+    let metrics = response.data.metrics || [];
+    metrics = aggregateMetrics(metrics, aggregation);
+
+    const responseData = {
+      experiment_id: id,
+      ...(category && { metric_category: category }),
+      metrics,
+      total: response.data.total || 0,
+      limit: pagination.limit,
+      offset: pagination.offset,
+      ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
+      ...(aggregation && { aggregation }),
+      timestamp: new Date().toISOString(),
+    };
+
+    experimentCache.set(cacheKey, responseData, 60);
+
+    return res.status(200).json({
+      ...responseData,
+      cached: false,
+    });
+  } catch (error) {
+    const pythonMissingOrDown =
+      (error.response && (error.response.status === 404 || error.response.status === 503)) ||
+      error.code === 'ECONNREFUSED' ||
+      error.code === 'ECONNABORTED';
+    if (pythonMissingOrDown && !isTestEnv() && experiment) {
+      // Fallback to persisted PostgreSQL metrics when experiment exists in DB
+      const persisted = await getMetricRecords(id, {
+        category,
+        startRound: start_round,
+        endRound: end_round,
+        limit: pagination.limit,
+        offset: pagination.offset,
+      });
+      let metrics = aggregateMetrics(persisted.metrics || [], aggregation);
+      const responseData = {
+        experiment_id: id,
+        ...(category && { metric_category: category }),
+        metrics,
+        total: persisted.total || metrics.length,
+        limit: pagination.limit,
+        offset: pagination.offset,
+        ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
+        ...(aggregation && { aggregation }),
+        persisted_fallback: true,
+        timestamp: new Date().toISOString(),
+      };
+      return res.status(200).json({ ...responseData, cached: false });
+    }
+    if (error.response && error.response.status === 404) {
+      throw new AppError('Experiment not found', 404, { experiment_id: id });
+    }
+    throw error;
+  }
+}
+
 router.get(
   '/:id/metrics',
-  authenticate, // Require authentication
+  authenticate,
   validateParams(experimentIdSchema),
   validateQuery(metricsQuerySchema),
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { metric_type, start_round, end_round, aggregation } = req.query;
-    const user = req.user;
-
-    // Check experiment ownership first
-    const expCacheKey = `experiment:${id}`;
-    let experiment = experimentCache.get(expCacheKey);
-
-    if (!experiment) {
-      try {
-        const response = await axiosClient.get(`/train/${id}/status`);
-        experiment = {
-          experiment_id: id,
-          ...response.data,
-        };
-        experimentCache.set(expCacheKey, experiment, 0);
-      } catch (error) {
-        if (error.response && error.response.status === 404) {
-          throw new AppError('Experiment not found', 404, { experiment_id: id });
-        }
-        throw error;
-      }
-    }
-
-    // Check authorization: owner or admin only (Requirement 38.4)
-    if (!hasExperimentAccess(user, experiment)) {
-      throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
-        experiment_id: id,
-      });
-    }
-
-    // Parse pagination parameters (support both page/page_size and limit/offset)
-    const pagination = parsePaginationParams(req.query);
-
-    // Build cache key with all query parameters including pagination and aggregation
-    const cacheKey = `metrics:${id}:all:${metric_type || 'all'}:${start_round || 0}:${end_round || 'end'}:${pagination.limit}:${pagination.offset}:${aggregation || 'none'}`;
-
-    // Check cache first (60 second TTL as per requirement 24.10)
-    const cachedData = experimentCache.get(cacheKey);
-
-    if (cachedData) {
-      return res.status(200).json({
-        ...cachedData,
-        cached: true,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    try {
-      // Query Python Backend for all metrics
-      const response = await axiosClient.get(`/train/${id}/metrics`, {
-        params: {
-          metric_type,
-          start_round,
-          end_round,
-          limit: pagination.limit,
-          offset: pagination.offset,
-        },
-      });
-
-      // Apply aggregation if requested (Requirement 24.9)
-      let metrics = response.data.metrics || [];
-      metrics = aggregateMetrics(metrics, aggregation);
-
-      // Build response data
-      const responseData = {
-        experiment_id: id,
-        metrics,
-        total: response.data.total || 0,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
-        ...(aggregation && { aggregation }),
-        timestamp: new Date().toISOString(),
-      };
-
-      // Cache for 60 seconds as per requirement 24.10
-      experimentCache.set(cacheKey, responseData, 60);
-
-      return res.status(200).json({
-        ...responseData,
-        cached: false,
-      });
-    } catch (error) {
-      // Handle 404 from Python backend
-      if (error.response && error.response.status === 404) {
-        throw new AppError('Experiment not found', 404, { experiment_id: id });
-      }
-      throw error;
-    }
-  })
+  asyncHandler((req, res) => serveExperimentMetrics(req, res, null))
 );
 
-/**
- * GET /api/experiments/:id/metrics/training
- * Retrieve training metrics for an experiment
- * Requirements: 24.4, 24.8, 24.9, 24.10, 38.4
- * Requires authorization: owner or admin only
- */
-router.get(
-  '/:id/metrics/training',
-  authenticate, // Require authentication
-  validateParams(experimentIdSchema),
-  validateQuery(metricsQuerySchema),
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { metric_type, start_round, end_round, aggregation } = req.query;
-    const user = req.user;
-
-    // Parse pagination parameters (support both page/page_size and limit/offset)
-    const pagination = parsePaginationParams(req.query);
-
-    // Check experiment ownership for authorization
-    const expCacheKey = `experiment:${id}`;
-    let experiment = experimentCache.get(expCacheKey);
-
-    if (!experiment) {
-      try {
-        const expResponse = await axiosClient.get(`/train/${id}/status`);
-        experiment = {
-          experiment_id: id,
-          ...expResponse.data,
-        };
-        experimentCache.set(expCacheKey, experiment, 0);
-      } catch (error) {
-        if (error.response && error.response.status === 404) {
-          throw new AppError('Experiment not found', 404, { experiment_id: id });
-        }
-        throw error;
-      }
-    }
-
-    // Check authorization: owner or admin only (Requirement 38.4)
-    if (!hasExperimentAccess(user, experiment)) {
-      throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
-        experiment_id: id,
-      });
-    }
-
-    const cacheKey = `metrics:${id}:training:${metric_type || 'all'}:${start_round || 0}:${end_round || 'end'}:${pagination.limit}:${pagination.offset}:${aggregation || 'none'}`;
-
-    // Check cache first (60 second TTL)
-    const cachedData = experimentCache.get(cacheKey);
-
-    if (cachedData) {
-      return res.status(200).json({
-        ...cachedData,
-        cached: true,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    try {
-      // Query Python Backend for training metrics
-      const response = await axiosClient.get(`/train/${id}/metrics/training`, {
-        params: {
-          metric_type,
-          start_round,
-          end_round,
-          limit: pagination.limit,
-          offset: pagination.offset,
-        },
-      });
-
-      // Apply aggregation if requested (Requirement 24.9)
-      let metrics = response.data.metrics || [];
-      metrics = aggregateMetrics(metrics, aggregation);
-
-      const responseData = {
-        experiment_id: id,
-        metric_category: 'training',
-        metrics,
-        total: response.data.total || 0,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
-        ...(aggregation && { aggregation }),
-        timestamp: new Date().toISOString(),
-      };
-
-      // Cache for 60 seconds
-      experimentCache.set(cacheKey, responseData, 60);
-
-      return res.status(200).json({
-        ...responseData,
-        cached: false,
-      });
-    } catch (error) {
-      // Handle 404 from Python backend
-      if (error.response && error.response.status === 404) {
-        throw new AppError('Experiment not found', 404, { experiment_id: id });
-      }
-      throw error;
-    }
-  })
-);
-
-/**
- * GET /api/experiments/:id/metrics/privacy
- * Retrieve privacy metrics for an experiment
- * Requirements: 24.5, 24.8, 24.9, 24.10, 38.4
- * Requires authorization: owner or admin only
- */
-router.get(
-  '/:id/metrics/privacy',
-  authenticate, // Require authentication
-  validateParams(experimentIdSchema),
-  validateQuery(metricsQuerySchema),
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { metric_type, start_round, end_round, aggregation } = req.query;
-    const user = req.user;
-
-    // Parse pagination parameters (support both page/page_size and limit/offset)
-    const pagination = parsePaginationParams(req.query);
-
-    // Check experiment ownership for authorization
-    const expCacheKey = `experiment:${id}`;
-    let experiment = experimentCache.get(expCacheKey);
-
-    if (!experiment) {
-      try {
-        const expResponse = await axiosClient.get(`/train/${id}/status`);
-        experiment = {
-          experiment_id: id,
-          ...expResponse.data,
-        };
-        experimentCache.set(expCacheKey, experiment, 0);
-      } catch (error) {
-        if (error.response && error.response.status === 404) {
-          throw new AppError('Experiment not found', 404, { experiment_id: id });
-        }
-        throw error;
-      }
-    }
-
-    // Check authorization: owner or admin only (Requirement 38.4)
-    if (!hasExperimentAccess(user, experiment)) {
-      throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
-        experiment_id: id,
-      });
-    }
-
-    const cacheKey = `metrics:${id}:privacy:${metric_type || 'all'}:${start_round || 0}:${end_round || 'end'}:${pagination.limit}:${pagination.offset}:${aggregation || 'none'}`;
-
-    // Check cache first (60 second TTL)
-    const cachedData = experimentCache.get(cacheKey);
-
-    if (cachedData) {
-      return res.status(200).json({
-        ...cachedData,
-        cached: true,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    try {
-      // Query Python Backend for privacy metrics
-      const response = await axiosClient.get(`/train/${id}/metrics/privacy`, {
-        params: {
-          metric_type,
-          start_round,
-          end_round,
-          limit: pagination.limit,
-          offset: pagination.offset,
-        },
-      });
-
-      // Apply aggregation if requested (Requirement 24.9)
-      let metrics = response.data.metrics || [];
-      metrics = aggregateMetrics(metrics, aggregation);
-
-      const responseData = {
-        experiment_id: id,
-        metric_category: 'privacy',
-        metrics,
-        total: response.data.total || 0,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
-        ...(aggregation && { aggregation }),
-        timestamp: new Date().toISOString(),
-      };
-
-      // Cache for 60 seconds
-      experimentCache.set(cacheKey, responseData, 60);
-
-      return res.status(200).json({
-        ...responseData,
-        cached: false,
-      });
-    } catch (error) {
-      // Handle 404 from Python backend
-      if (error.response && error.response.status === 404) {
-        throw new AppError('Experiment not found', 404, { experiment_id: id });
-      }
-      throw error;
-    }
-  })
-);
-
-/**
- * GET /api/experiments/:id/metrics/communication
- * Retrieve communication metrics for an experiment
- * Requirements: 24.6, 24.8, 24.9, 24.10, 38.4
- * Requires authorization: owner or admin only
- */
-router.get(
-  '/:id/metrics/communication',
-  authenticate, // Require authentication
-  validateParams(experimentIdSchema),
-  validateQuery(metricsQuerySchema),
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { metric_type, start_round, end_round, aggregation } = req.query;
-    const user = req.user;
-
-    // Parse pagination parameters (support both page/page_size and limit/offset)
-    const pagination = parsePaginationParams(req.query);
-
-    // Check experiment ownership for authorization
-    const expCacheKey = `experiment:${id}`;
-    let experiment = experimentCache.get(expCacheKey);
-
-    if (!experiment) {
-      try {
-        const expResponse = await axiosClient.get(`/train/${id}/status`);
-        experiment = {
-          experiment_id: id,
-          ...expResponse.data,
-        };
-        experimentCache.set(expCacheKey, experiment, 0);
-      } catch (error) {
-        if (error.response && error.response.status === 404) {
-          throw new AppError('Experiment not found', 404, { experiment_id: id });
-        }
-        throw error;
-      }
-    }
-
-    // Check authorization: owner or admin only (Requirement 38.4)
-    if (!hasExperimentAccess(user, experiment)) {
-      throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
-        experiment_id: id,
-      });
-    }
-
-    const cacheKey = `metrics:${id}:communication:${metric_type || 'all'}:${start_round || 0}:${end_round || 'end'}:${pagination.limit}:${pagination.offset}:${aggregation || 'none'}`;
-
-    // Check cache first (60 second TTL)
-    const cachedData = experimentCache.get(cacheKey);
-
-    if (cachedData) {
-      return res.status(200).json({
-        ...cachedData,
-        cached: true,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    try {
-      // Query Python Backend for communication metrics
-      const response = await axiosClient.get(`/train/${id}/metrics/communication`, {
-        params: {
-          metric_type,
-          start_round,
-          end_round,
-          limit: pagination.limit,
-          offset: pagination.offset,
-        },
-      });
-
-      // Apply aggregation if requested (Requirement 24.9)
-      let metrics = response.data.metrics || [];
-      metrics = aggregateMetrics(metrics, aggregation);
-
-      const responseData = {
-        experiment_id: id,
-        metric_category: 'communication',
-        metrics,
-        total: response.data.total || 0,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
-        ...(aggregation && { aggregation }),
-        timestamp: new Date().toISOString(),
-      };
-
-      // Cache for 60 seconds
-      experimentCache.set(cacheKey, responseData, 60);
-
-      return res.status(200).json({
-        ...responseData,
-        cached: false,
-      });
-    } catch (error) {
-      // Handle 404 from Python backend
-      if (error.response && error.response.status === 404) {
-        throw new AppError('Experiment not found', 404, { experiment_id: id });
-      }
-      throw error;
-    }
-  })
-);
-
-/**
- * GET /api/experiments/:id/metrics/evaluation
- * Retrieve evaluation metrics for an experiment
- * Requirements: 24.7, 24.8, 24.9, 24.10, 38.4
- * Requires authorization: owner or admin only
- */
-router.get(
-  '/:id/metrics/evaluation',
-  authenticate, // Require authentication
-  validateParams(experimentIdSchema),
-  validateQuery(metricsQuerySchema),
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { metric_type, start_round, end_round, aggregation } = req.query;
-    const user = req.user;
-
-    // Parse pagination parameters (support both page/page_size and limit/offset)
-    const pagination = parsePaginationParams(req.query);
-
-    // Check experiment ownership for authorization
-    const expCacheKey = `experiment:${id}`;
-    let experiment = experimentCache.get(expCacheKey);
-
-    if (!experiment) {
-      try {
-        const expResponse = await axiosClient.get(`/train/${id}/status`);
-        experiment = {
-          experiment_id: id,
-          ...expResponse.data,
-        };
-        experimentCache.set(expCacheKey, experiment, 0);
-      } catch (error) {
-        if (error.response && error.response.status === 404) {
-          throw new AppError('Experiment not found', 404, { experiment_id: id });
-        }
-        throw error;
-      }
-    }
-
-    // Check authorization: owner or admin only (Requirement 38.4)
-    if (!hasExperimentAccess(user, experiment)) {
-      throw new AppError('Access denied: You do not have permission to access this experiment', 403, {
-        experiment_id: id,
-      });
-    }
-
-    const cacheKey = `metrics:${id}:evaluation:${metric_type || 'all'}:${start_round || 0}:${end_round || 'end'}:${pagination.limit}:${pagination.offset}:${aggregation || 'none'}`;
-
-    // Check cache first (60 second TTL)
-    const cachedData = experimentCache.get(cacheKey);
-
-    if (cachedData) {
-      return res.status(200).json({
-        ...cachedData,
-        cached: true,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    try {
-      // Query Python Backend for evaluation metrics
-      const response = await axiosClient.get(`/train/${id}/metrics/evaluation`, {
-        params: {
-          metric_type,
-          start_round,
-          end_round,
-          limit: pagination.limit,
-          offset: pagination.offset,
-        },
-      });
-
-      // Apply aggregation if requested (Requirement 24.9)
-      let metrics = response.data.metrics || [];
-      metrics = aggregateMetrics(metrics, aggregation);
-
-      const responseData = {
-        experiment_id: id,
-        metric_category: 'evaluation',
-        metrics,
-        total: response.data.total || 0,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        ...(pagination.page !== null && { page: pagination.page, page_size: pagination.page_size }),
-        ...(aggregation && { aggregation }),
-        timestamp: new Date().toISOString(),
-      };
-
-      // Cache for 60 seconds
-      experimentCache.set(cacheKey, responseData, 60);
-
-      return res.status(200).json({
-        ...responseData,
-        cached: false,
-      });
-    } catch (error) {
-      // Handle 404 from Python backend
-      if (error.response && error.response.status === 404) {
-        throw new AppError('Experiment not found', 404, { experiment_id: id });
-      }
-      throw error;
-    }
-  })
-);
+['training', 'privacy', 'communication', 'evaluation'].forEach((category) => {
+  router.get(
+    `/:id/metrics/${category}`,
+    authenticate,
+    validateParams(experimentIdSchema),
+    validateQuery(metricsQuerySchema),
+    asyncHandler((req, res) => serveExperimentMetrics(req, res, category))
+  );
+});
 
 /**
  * GET /api/experiments/:id/report
@@ -1511,10 +1222,20 @@ router.get(
     const { id } = req.params;
     const user = req.user;
     let experiment = experimentCache.get(`experiment:${id}`);
+    if (!experiment && !isTestEnv()) {
+      experiment = await getPersistedExperiment(id);
+    }
 
     if (!experiment) {
-      const response = await axiosClient.get(`/train/${id}/status`);
-      experiment = { experiment_id: id, ...response.data };
+      try {
+        const response = await axiosClient.get(`/train/${id}/status`);
+        experiment = { experiment_id: id, ...response.data };
+      } catch (err) {
+        if (err.response?.status === 404) {
+          throw new AppError('Experiment report data not available', 404, { experiment_id: id });
+        }
+        throw err;
+      }
     }
     if (!hasExperimentAccess(user, experiment)) {
       throw new AppError('Access denied: you do not have permission to view this report', 403, {
@@ -1528,6 +1249,48 @@ router.get(
       });
       return res.status(200).json(response.data);
     } catch (error) {
+      const pythonMissingOrDown =
+        error.response?.status === 404 ||
+        error.response?.status === 503 ||
+        error.code === 'ECONNREFUSED' ||
+        error.code === 'ECONNABORTED';
+      if (pythonMissingOrDown && !isTestEnv() && experiment) {
+        const [trainRecs, privRecs, commRecs] = await Promise.all([
+          getMetricRecords(id, { category: 'training', limit: 200, offset: 0 }),
+          getMetricRecords(id, { category: 'privacy', limit: 200, offset: 0 }),
+          getMetricRecords(id, { category: 'communication', limit: 200, offset: 0 }),
+        ]);
+        const latestTrain = (trainRecs.metrics || []).slice(-1)[0] || {};
+        const latestPriv = (privRecs.metrics || []).slice(-1)[0] || {};
+        const totalBytes = (commRecs.metrics || []).reduce(
+          (sum, c) => sum + Number(c.bytes_sent ?? c.round_upload_bytes ?? c.upload_bytes ?? 0) + Number(c.bytes_received ?? 0),
+          0
+        );
+        return res.status(200).json({
+          experiment_id: id,
+          experiment_name: experiment.config?.experiment_name || id,
+          status: experiment.status || 'unknown',
+          current_round: experiment.current_round ?? 0,
+          total_rounds: experiment.total_rounds ?? 0,
+          utility: latestTrain,
+          privacy: {
+            mechanism: experiment.config?.epsilon ? 'dp_fedavg' : 'fedavg',
+            target_epsilon: experiment.config?.epsilon ?? null,
+            target_delta: experiment.config?.delta ?? null,
+            current_epsilon: latestPriv.epsilon ?? latestPriv.epsilon_consumed ?? null,
+          },
+          communication: {
+            total_bytes: totalBytes,
+            total_mb: totalBytes > 0 ? totalBytes / (1024 * 1024) : 0,
+          },
+          mia: {
+            status: latestPriv.mia_success_rate != null ? 'measured' : 'unavailable',
+            mia_success_rate: latestPriv.mia_success_rate ?? null,
+            mia_auc: latestPriv.mia_auc ?? null,
+          },
+          persisted_fallback: true,
+        });
+      }
       if (error.response?.status === 404) {
         throw new AppError('Experiment report data not available', 404, { experiment_id: id });
       }
@@ -1658,18 +1421,9 @@ async function syncAggregatedRoundCacheAndDb({ id, round, clientId, aggStats, re
       0
     );
   }
-  const keys = experimentCache.keys();
-  keys.forEach((key) => {
-    if (
-      key.startsWith('experiments:list:') ||
-      key.startsWith('experiments:federated:') ||
-      key.startsWith(`metrics:${id}:`)
-    ) {
-      experimentCache.del(key);
-    }
-  });
+  invalidateExperimentListAndMetricCaches(id);
 
-  if (process.env.NODE_ENV !== 'test' && typeof round === 'number') {
+  if (!isTestEnv() && typeof round === 'number') {
     try {
       await updatePersistedExperiment(id, {
         status: 'running',
@@ -1678,7 +1432,36 @@ async function syncAggregatedRoundCacheAndDb({ id, round, clientId, aggStats, re
     } catch (e) {
       // Non-fatal if DB row wasn't created via Node API
     }
+    await persistLatestMetricsSnapshot(id);
   }
+}
+
+function sanitizeMetricsForClient(username, training, communication) {
+  const ownId = username;
+  const filteredTraining = (training || []).map((entry) => {
+    const stripRecord = (rec = {}) => {
+      const ownMetrics = Array.isArray(rec.client_metrics)
+        ? rec.client_metrics.filter((c) => c.client_id === ownId)
+        : [];
+      const { client_loss, client_ledger, ...rest } = rec;
+      return { ...rest, client_metrics: ownMetrics };
+    };
+    if (Array.isArray(entry?.data)) {
+      return { ...entry, data: entry.data.map(stripRecord) };
+    }
+    return stripRecord(entry);
+  });
+  const filteredCommunication = (communication || []).map((entry) => {
+    const stripComm = (rec = {}) => {
+      const { participating_clients, client_sample_counts, client_ledger, ...rest } = rec;
+      return rest;
+    };
+    if (Array.isArray(entry?.data)) {
+      return { ...entry, data: entry.data.map(stripComm) };
+    }
+    return stripComm(entry);
+  });
+  return { training: filteredTraining, communication: filteredCommunication };
 }
 
 /**
@@ -1693,6 +1476,11 @@ router.get(
   asyncHandler(async (req, res) => {
     const { id } = req.params;
     const user = req.user;
+    let experimentRecord = experimentCache.get(`experiment:${id}`);
+    if (!experimentRecord && !isTestEnv()) {
+      experimentRecord = await getPersistedExperiment(id);
+    }
+
     try {
       const [statusRes, trainRes, privRes, commRes] = await Promise.all([
         axiosClient.get(`/train/${id}/status`),
@@ -1701,10 +1489,6 @@ router.get(
         axiosClient.get(`/train/${id}/metrics/communication`, { params: { limit: 100, offset: 0 } }),
       ]);
 
-      let experimentRecord = experimentCache.get(`experiment:${id}`);
-      if (!experimentRecord && process.env.NODE_ENV !== 'test') {
-        experimentRecord = await getPersistedExperiment(id);
-      }
       const statusData = statusRes.data || {};
       const mergedExp = experimentRecord ? { ...experimentRecord, ...statusData, experiment_id: id } : { ...statusData, experiment_id: id };
 
@@ -1719,30 +1503,7 @@ router.get(
       const privacy = privRes.data?.metrics || [];
 
       if (user.role !== 'admin') {
-        const ownId = user.username;
-        training = training.map((entry) => {
-          const stripRecord = (rec = {}) => {
-            const ownMetrics = Array.isArray(rec.client_metrics)
-              ? rec.client_metrics.filter((c) => c.client_id === ownId)
-              : [];
-            const { client_loss, client_ledger, ...rest } = rec;
-            return { ...rest, client_metrics: ownMetrics };
-          };
-          if (Array.isArray(entry?.data)) {
-            return { ...entry, data: entry.data.map(stripRecord) };
-          }
-          return stripRecord(entry);
-        });
-        communication = communication.map((entry) => {
-          const stripComm = (rec = {}) => {
-            const { participating_clients, client_sample_counts, client_ledger, ...rest } = rec;
-            return rest;
-          };
-          if (Array.isArray(entry?.data)) {
-            return { ...entry, data: entry.data.map(stripComm) };
-          }
-          return stripComm(entry);
-        });
+        ({ training, communication } = sanitizeMetricsForClient(user.username, training, communication));
       }
 
       return res.status(200).json({
@@ -1756,7 +1517,36 @@ router.get(
         timestamp: new Date().toISOString(),
       });
     } catch (error) {
+      if (error instanceof AppError) throw error;
       if (error.response?.status === 404) {
+        if (!isTestEnv() && experimentRecord) {
+          if (!isRemoteFederatedExperiment(experimentRecord) && !hasExperimentAccess(user, experimentRecord)) {
+            throw new AppError('Access denied: You do not have permission to view this experiment', 403, {
+              experiment_id: id,
+            });
+          }
+          const [trainDb, privDb, commDb] = await Promise.all([
+            getMetricRecords(id, { category: 'training', limit: 100, offset: 0 }),
+            getMetricRecords(id, { category: 'privacy', limit: 100, offset: 0 }),
+            getMetricRecords(id, { category: 'communication', limit: 100, offset: 0 }),
+          ]);
+          let training = trainDb.metrics || [];
+          let communication = commDb.metrics || [];
+          if (user.role !== 'admin') {
+            ({ training, communication } = sanitizeMetricsForClient(user.username, training, communication));
+          }
+          return res.status(200).json({
+            experiment_id: id,
+            status: experimentRecord.status,
+            current_round: experimentRecord.current_round ?? 0,
+            total_rounds: experimentRecord.total_rounds ?? 0,
+            training,
+            privacy: privDb.metrics || [],
+            communication,
+            persisted_fallback: true,
+            timestamp: new Date().toISOString(),
+          });
+        }
         throw new AppError('Experiment not found', 404, { experiment_id: id });
       }
       throw error;
@@ -1774,6 +1564,26 @@ router.post(
   validateParams(experimentIdSchema),
   asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const user = req.user;
+
+    let experiment = experimentCache.get(`experiment:${id}`);
+    if (!experiment && !isTestEnv()) {
+      experiment = await getPersistedExperiment(id);
+    }
+    if (!experiment) {
+      try {
+        const statusRes = await axiosClient.get(`/train/${id}/status`);
+        experiment = { experiment_id: id, ...statusRes.data };
+      } catch (e) {
+        // Let backend upload handler report 404 if not found
+      }
+    }
+    if (experiment && !isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+      throw new AppError('Access denied: You do not have permission to upload to this experiment', 403, {
+        experiment_id: id,
+      });
+    }
+
     try {
       let response;
       const contentType = req.headers['content-type'] || '';
@@ -1781,7 +1591,7 @@ router.post(
         response = await axiosClient.post(`/api/train/${id}/model/upload`, req, {
           headers: {
             'Content-Type': contentType,
-            'X-Client-Id': req.headers['x-client-id'] || req.user?.username || 'client_remote',
+            'X-Client-Id': req.headers['x-client-id'] || user?.username || 'client_remote',
           },
           timeout: 180000,
           maxBodyLength: Infinity,
@@ -1791,7 +1601,7 @@ router.post(
         response = await axiosClient.post(`/api/train/${id}/model/upload`, req.body, {
           headers: {
             'Content-Type': 'application/octet-stream',
-            'X-Client-Id': req.headers['x-client-id'] || req.user?.username || 'client_remote',
+            'X-Client-Id': req.headers['x-client-id'] || user?.username || 'client_remote',
             'X-Num-Samples': req.headers['x-num-samples'] || '100',
           },
           timeout: 180000,
@@ -1799,7 +1609,11 @@ router.post(
           maxContentLength: Infinity,
         });
       } else {
-        response = await axiosClient.post(`/api/train/${id}/model/upload`, req.body, {
+        const bodyPayload = req.body && typeof req.body === 'object' ? { ...req.body } : req.body;
+        if (bodyPayload && typeof bodyPayload === 'object' && user?.role !== 'admin' && !bodyPayload.client_id) {
+          bodyPayload.client_id = user.username;
+        }
+        response = await axiosClient.post(`/api/train/${id}/model/upload`, bodyPayload, {
           timeout: 180000,
           maxBodyLength: Infinity,
           maxContentLength: Infinity,
@@ -1960,9 +1774,27 @@ router.post(
       }
     }
 
-    // Update cache with new data
+    // Persist metric updates and keep DB/cache consistent
+    if (!isTestEnv() && metricData) {
+      const roundVal = metricData.round ?? updateData.round_number;
+      if (metricType === 'training_round_complete' && roundVal != null) {
+        await saveMetricRecord(experimentId, roundVal, 'training', metricData);
+        await persistLatestMetricsSnapshot(experimentId);
+        invalidateExperimentListAndMetricCaches(experimentId);
+      } else if (metricType === 'privacy_budget_update' && roundVal != null) {
+        await saveMetricRecord(experimentId, roundVal, 'privacy', metricData);
+        invalidateExperimentListAndMetricCaches(experimentId);
+      } else if (metricType === 'experiment_status_change') {
+        invalidateExperimentListAndMetricCaches(experimentId);
+      }
+    }
+
+    // Update cache and persisted row with new data
     const cacheKey = `experiment:${experimentId}`;
-    const cachedData = experimentCache.get(cacheKey);
+    let cachedData = experimentCache.get(cacheKey);
+    if (!cachedData && !isTestEnv()) {
+      cachedData = await getPersistedExperiment(experimentId);
+    }
 
     if (cachedData) {
       const updatedData = {

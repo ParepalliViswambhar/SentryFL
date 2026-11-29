@@ -321,14 +321,11 @@ describe('WebSocketServer', () => {
 
       let client1Received = false;
       let client2Received = false;
+      let readyCount = 0;
 
-      client1.on('connect', () => {
-        client1.emit('subscribe', 'exp-505');
-      });
-
-      client1.on('subscribed', () => {
-        // Client2 doesn't subscribe
-        setTimeout(() => {
+      const onClientReady = () => {
+        readyCount += 1;
+        if (readyCount === 2) {
           wsServer.broadcastTrainingRoundComplete('exp-505', {
             round: 3,
             loss: 0.2,
@@ -336,8 +333,20 @@ describe('WebSocketServer', () => {
             gradientNorm: 0.6,
             clientsParticipated: 4,
           });
-        }, 100);
+          setTimeout(() => {
+            expect(client1Received).toBe(true);
+            expect(client2Received).toBe(false);
+            done();
+          }, 200);
+        }
+      };
+
+      client1.on('connect', () => {
+        client1.emit('subscribe', 'exp-505');
       });
+
+      client1.on('subscribed', onClientReady);
+      client2.on('connect', onClientReady);
 
       client1.on('training_round_complete', () => {
         client1Received = true;
@@ -346,13 +355,6 @@ describe('WebSocketServer', () => {
       client2.on('training_round_complete', () => {
         client2Received = true;
       });
-
-      // Wait and verify only client1 received the event
-      setTimeout(() => {
-        expect(client1Received).toBe(true);
-        expect(client2Received).toBe(false);
-        done();
-      }, 300);
     });
   });
 

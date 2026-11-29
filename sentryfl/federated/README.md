@@ -121,7 +121,7 @@ Update parameter masks periodically during federated training.
 Run the unit tests:
 
 ```bash
-pytest sentryfl/federated/test_adms.py -v
+pytest tests/sentryfl/federated/test_adms.py -v
 ```
 
 Run the verification script:
@@ -414,7 +414,7 @@ Reset training metrics (e.g., for new training round).
 Run the comprehensive unit test suite:
 
 ```bash
-pytest sentryfl/federated/test_client.py -v
+pytest tests/sentryfl/federated/test_client.py -v
 ```
 
 Test categories:

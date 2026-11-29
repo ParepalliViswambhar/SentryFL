@@ -315,7 +315,7 @@ class AggregationServer:
     def aggregate_updates(
         self,
         round_num: int,
-        min_clients: int = 1
+        min_clients: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Aggregate client updates using FedAvg or Byzantine-robust method.
@@ -326,7 +326,10 @@ class AggregationServer:
         
         Args:
             round_num: Current training round number
-            min_clients: Minimum number of clients required for aggregation
+            min_clients: Minimum number of clients required for aggregation.
+                When omitted, uses ``self.dp_min_clients`` for DP-FedAvg and 1
+                otherwise. Passing ``min_clients=1`` explicitly permits single-client
+                sequential aggregation even when DP-FedAvg is configured.
             
         Returns:
             Dictionary with aggregation statistics
@@ -335,18 +338,24 @@ class AggregationServer:
         """
         self.current_round = round_num
 
-        if min_clients < 1:
-            raise ValueError(f"min_clients must be >= 1, got {min_clients}")
+        if min_clients is None:
+            effective_min = self.dp_min_clients if self.dp_fedavg is not None else 1
+        else:
+            if min_clients < 1:
+                raise ValueError(f"min_clients must be >= 1, got {min_clients}")
+            effective_min = (
+                1
+                if min_clients == 1
+                else (
+                    max(min_clients, self.dp_min_clients)
+                    if self.dp_fedavg is not None
+                    else min_clients
+                )
+            )
         
         logger.info(
             f"Starting aggregation for round {round_num} "
             f"with {len(self.pending_updates)} clients"
-        )
-        
-        # DP-FedAvg needs enough clients for the (1/n)-scaled noise to be usable,
-        # but allows single-client aggregation when min_clients=1 is explicitly requested.
-        effective_min = min_clients if min_clients == 1 else (
-            max(min_clients, self.dp_min_clients) if self.dp_fedavg is not None else min_clients
         )
 
         # Check minimum client requirement

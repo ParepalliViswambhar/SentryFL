@@ -495,12 +495,11 @@ const experimentsSlice = createSlice({
         state.error = null;
       })
       .addCase(pauseExperiment.fulfilled, (state, action) => {
-        const index = state.list.findIndex(exp => exp.id === action.payload.id);
-        if (index !== -1) {
-          state.list[index] = action.payload;
-        }
-        if (state.current && state.current.id === action.payload.id) {
-          state.current = action.payload;
+        const existingIndex = state.list.findIndex(exp => exp.id === action.payload.id);
+        if (existingIndex !== -1) {
+          applyStatusUpdate(state, action.payload);
+        } else if (state.current && state.current.id === action.payload.id) {
+          applyStatusUpdate(state, action.payload);
         }
       })
       .addCase(pauseExperiment.rejected, (state, action) => {
@@ -512,12 +511,11 @@ const experimentsSlice = createSlice({
         state.error = null;
       })
       .addCase(resumeExperiment.fulfilled, (state, action) => {
-        const index = state.list.findIndex(exp => exp.id === action.payload.id);
-        if (index !== -1) {
-          state.list[index] = action.payload;
-        }
-        if (state.current && state.current.id === action.payload.id) {
-          state.current = action.payload;
+        const existingIndex = state.list.findIndex(exp => exp.id === action.payload.id);
+        if (existingIndex !== -1) {
+          applyStatusUpdate(state, action.payload);
+        } else if (state.current && state.current.id === action.payload.id) {
+          applyStatusUpdate(state, action.payload);
         }
       })
       .addCase(resumeExperiment.rejected, (state, action) => {

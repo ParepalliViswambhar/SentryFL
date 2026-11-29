@@ -191,13 +191,53 @@ def load_local_dataset(data_path, target_dim, window_size=100, stride=1):
         if isinstance(raw, np.lib.npyio.NpzFile):
             raw = raw[raw.files[0]]
     else:
+        import csv
+        raw = None
         try:
-            import pandas as pd
-            df = pd.read_csv(path, sep=None, engine="python")
-            num_cols = df.select_dtypes(include=[np.number]).columns
-            raw = df[num_cols].values
+            rows = []
+            with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+                sample = f.read(4096)
+                f.seek(0)
+                try:
+                    delim = csv.Sniffer().sniff(sample, delimiters=",;\\t| ").delimiter
+                except Exception:
+                    delim = ","
+                for row in csv.reader(f, delimiter=delim):
+                    if not row or (len(row) == 1 and not row[0].strip()) or row[0].lstrip().startswith("#"):
+                        continue
+                    parsed = []
+                    for cell in row:
+                        text = cell.strip()
+                        try:
+                            parsed.append(float(text) if text != "" else float("nan"))
+                        except ValueError:
+                            parsed.append(float("nan"))
+                    rows.append(parsed)
+            if rows and len({len(r) for r in rows}) == 1:
+                raw = np.asarray(rows, dtype=np.float32)
+                if raw.ndim == 2 and len(raw) > 1 and np.all(np.isnan(raw[0])):
+                    raw = raw[1:]
+                if raw.ndim == 2 and raw.size > 0:
+                    valid_cols = ~np.all(np.isnan(raw), axis=0)
+                    if np.any(valid_cols):
+                        raw = raw[:, valid_cols]
         except Exception:
-            raw = np.loadtxt(path, delimiter=",")
+            raw = None
+        if raw is None or raw.size == 0 or np.all(np.isnan(raw)):
+            try:
+                import pandas as pd
+                df = pd.read_csv(path, sep=None, engine="python")
+                num_cols = df.select_dtypes(include=[np.number]).columns
+                if len(num_cols) == 0:
+                    raise ValueError(f"No numeric telemetry columns found in {path}")
+                raw = df[num_cols].values
+            except ImportError:
+                raw = np.genfromtxt(path, delimiter=",", skip_header=1)
+                if raw.ndim == 2:
+                    valid_cols = ~np.all(np.isnan(raw), axis=0)
+                    raw = raw[:, valid_cols]
+                if raw.size == 0 or np.all(np.isnan(raw)):
+                    raise ValueError(f"No numeric telemetry columns found in {path}")
 
     if raw.ndim == 1:
         raw = raw.reshape(-1, 1)
@@ -289,32 +329,45 @@ def main():
     parser.add_argument("--username", default=None)
     parser.add_argument("--password", default=None)
     parser.add_argument("--data", default=None)
+    parser.add_argument("--model", default=None, help="Optional path to an already-downloaded global-model.pt")
     parser.add_argument("--mode", choices=["predict", "finetune", "auto", "mia"], default=None)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--no-upload", action="store_true", help="Save local update .pt without uploading yet")
+    parser.add_argument("--out", default=None, help="Optional output path for update .pt")
     args = parser.parse_args()
 
     print("=== SentryFL Interactive Edge Client ===")
     print(f"Target Experiment: {DEFAULT_EXPERIMENT_NAME} ({DEFAULT_EXPERIMENT_ID})")
-    print("Your raw data remains strictly on your local computer.\\n")
-
-    server_url = (args.server or input(f"Server URL [{DEFAULT_SERVER_URL}]: ").strip() or DEFAULT_SERVER_URL).rstrip("/")
-    if server_url.endswith("/api"):
-        server_url = server_url[:-4]
-    exp_id = args.experiment or input(f"Experiment ID [{DEFAULT_EXPERIMENT_ID}]: ").strip() or DEFAULT_EXPERIMENT_ID
-    username = args.username or input("Username [client1]: ").strip() or "client1"
-    password = args.password or getpass.getpass("Password: ")
-
-    auth = _http_json("POST", f"{server_url}/api/auth/login", body={"username": username, "password": password})
-    token = auth.get("token") or auth.get("accessToken")
-    print(f"Authenticated as {username}.")
+    print("CLIENT BOUNDARY: Training runs strictly on your client server/host.")
+    print("Admin CANNOT monitor your raw data or local training steps.\\n")
 
     mode = args.mode
+    local_only_predict = mode == "predict" and bool(args.model) and Path(args.model).exists()
+    local_only_finetune = mode == "finetune" and args.no_upload and bool(args.model) and Path(args.model).exists()
+
+    server_url = DEFAULT_SERVER_URL.rstrip("/")
+    exp_id = args.experiment or DEFAULT_EXPERIMENT_ID
+    username = args.username or "client1"
+    token = None
+
+    if not (local_only_predict or local_only_finetune):
+        server_url = (args.server or input(f"Server URL [{DEFAULT_SERVER_URL}]: ").strip() or DEFAULT_SERVER_URL).rstrip("/")
+        if server_url.endswith("/api"):
+            server_url = server_url[:-4]
+        exp_id = args.experiment or input(f"Experiment ID [{DEFAULT_EXPERIMENT_ID}]: ").strip() or DEFAULT_EXPERIMENT_ID
+        username = args.username or input("Username [client1]: ").strip() or "client1"
+        password = args.password or getpass.getpass("Password: ")
+
+        auth = _http_json("POST", f"{server_url}/api/auth/login", body={"username": username, "password": password})
+        token = auth.get("token") or auth.get("accessToken")
+        print(f"Authenticated as {username}.")
+
     if not mode:
         print("\\nChoose what you want to do:")
-        print("  1) Download global model & run local anomaly detection (inference only)")
-        print("  2) Download global model, finetune locally on your dataset & upload weights")
+        print("  1) Download (or load local) global model & run local anomaly detection (inference only)")
+        print("  2) Download (or load local) global model, finetune locally on your dataset & upload weights")
         print("  3) Run full round (predict locally -> finetune locally -> upload weights)")
         print("  4) Request or view MIA privacy audit report from admin")
         pick = input("Choice [1-4, default 3]: ").strip() or "3"
@@ -335,10 +388,16 @@ def main():
         if not Path(data_path).exists():
             print(f"File not found: {data_path}")
 
-    print(f"\\n[1] Downloading latest global model from {server_url}...")
-    model_bytes = _http_bytes(f"{server_url}/api/experiments/{exp_id}/model", token=token)
-    model_file = Path(f"{exp_id[:8]}-global-model.pt")
-    model_file.write_bytes(model_bytes)
+    if args.model and Path(args.model).exists():
+        model_file = Path(args.model)
+        print(f"\\n[1] Loading local global model file {model_file}...")
+        model_bytes = model_file.read_bytes()
+    else:
+        print(f"\\n[1] Downloading latest global model from {server_url}...")
+        model_bytes = _http_bytes(f"{server_url}/api/experiments/{exp_id}/model", token=token)
+        model_file = Path(f"{exp_id[:8]}-global-model.pt")
+        model_file.write_bytes(model_bytes)
+
     model, input_dim, current_round = load_global_model(model_file)
     print(f"Loaded global model Round {current_round} ({len(model_bytes):,} bytes, input_dim={input_dim}).")
 
@@ -351,8 +410,12 @@ def main():
         print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}) -> {pred_out}")
 
     if mode in ("finetune", "auto"):
-        print(f"[Finetune] Training locally for {args.epochs} epochs...")
-        upd_file, metrics = run_local_finetune(model, windows, username, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr)
+        print(f"[Finetune] Training locally on private data for {args.epochs} epochs (admin cannot monitor this step)...")
+        upd_file, metrics = run_local_finetune(model, windows, username, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, out_path=args.out)
+        print(f"[Finetune] Saved update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f})")
+        if args.no_upload or not token:
+            print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in the Client Workspace UI or rerun without --no-upload.")
+            return
         b64 = base64.b64encode(upd_file.read_bytes()).decode("ascii")
         resp = _http_json(
             "POST",

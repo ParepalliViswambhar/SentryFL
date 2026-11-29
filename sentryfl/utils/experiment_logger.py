@@ -27,6 +27,16 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 
+def _json_default(obj):
+    if hasattr(obj, "item"):
+        return obj.item()
+    if hasattr(obj, "tolist"):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+
+
 class ExperimentLogger:
     """
     Comprehensive experiment logger for tracking and reproducibility.
@@ -120,7 +130,7 @@ class ExperimentLogger:
         
         init_file = self.log_dir / "experiment_info.json"
         with open(init_file, 'w') as f:
-            json.dump(init_info, f, indent=2)
+            json.dump(init_info, f, indent=2, default=_json_default)
     
     def log_hyperparameters(self, hyperparameters: Dict[str, Any]):
         """
@@ -136,7 +146,7 @@ class ExperimentLogger:
         # Save to file
         hparams_file = self.log_dir / "hyperparameters.json"
         with open(hparams_file, 'w') as f:
-            json.dump(self.hyperparameters, f, indent=2)
+            json.dump(self.hyperparameters, f, indent=2, default=_json_default)
         
         # Log to TensorBoard
         if self.tensorboard_writer:
@@ -215,7 +225,8 @@ class ExperimentLogger:
         
         # Log to TensorBoard
         if self.tensorboard_writer:
-            self.tensorboard_writer.add_scalar("Privacy/Epsilon", epsilon, round_num)
+            if epsilon is not None:
+                self.tensorboard_writer.add_scalar("Privacy/Epsilon", epsilon, round_num)
             if delta is not None:
                 self.tensorboard_writer.add_scalar("Privacy/Delta", delta, round_num)
             if mia_success_rate is not None:
@@ -388,7 +399,7 @@ class ExperimentLogger:
         }
         
         with open(filepath, 'w') as f:
-            json.dump(export_data, f, indent=2)
+            json.dump(export_data, f, indent=2, default=_json_default)
         
         return str(filepath)
     
@@ -514,7 +525,7 @@ class ExperimentLogger:
         # Write final summary
         summary_file = self.log_dir / "summary.json"
         with open(summary_file, 'w') as f:
-            json.dump(self.get_summary(), f, indent=2)
+            json.dump(self.get_summary(), f, indent=2, default=_json_default)
     
     def __enter__(self):
         """Context manager entry."""
@@ -554,6 +565,6 @@ def compare_experiments(experiment_dirs: List[str], output_file: str = "comparis
     
     # Write comparison to file
     with open(output_file, 'w') as f:
-        json.dump(comparison, f, indent=2)
+        json.dump(comparison, f, indent=2, default=_json_default)
     
     return comparison

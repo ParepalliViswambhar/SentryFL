@@ -25,6 +25,7 @@ import {
   addPrivacyBudgetWarning,
 } from '../store/slices/notificationsSlice';
 import { initializeWebSocket } from '../api/websocket';
+import { getEffectiveRole } from '../utils/tokenUtils';
 
 const EVENT_NAMES = [
   'training_round_complete',
@@ -48,7 +49,8 @@ export default function useLiveExperiments(focusedId = null, options = {}) {
   const dispatch = useDispatch();
   const token = useSelector((state) => state.auth?.token);
   const currentUser = useSelector((state) => state.auth?.user);
-  const isAdminView = !currentUser || currentUser.role === 'admin';
+  const effectiveRole = getEffectiveRole(currentUser);
+  const isAdminView = effectiveRole === 'admin' || !effectiveRole;
   const activeExperiments = useSelector(selectActiveExperiments);
   const [status, setStatus] = useState('disconnected');
   const [error, setError] = useState(null);

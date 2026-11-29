@@ -99,14 +99,27 @@ const configSchema = Joi.object({
 
   // Dataset configuration
   dataset: Joi.string()
-    .valid('kdd99', 'nsl-kdd', 'unsw-nb15', 'cicids2017', 'custom')
+    .valid('kdd99', 'nsl-kdd', 'unsw-nb15', 'cicids2017', 'custom', 'SMD', 'smd', 'NSL-KDD')
     .required()
     .description('Dataset to use for training'),
 
   data_split: Joi.string()
-    .valid('iid', 'non-iid', 'heterogeneous')
+    .valid('iid', 'non-iid', 'non_iid', 'heterogeneous')
     .default('iid')
     .description('Data distribution strategy across clients'),
+
+  // Optional experiment runtime preferences preserved in templates
+  data_source: Joi.string().valid('synthetic', 'real').optional(),
+  max_train_rows: Joi.number().integer().min(100).optional(),
+  max_test_rows: Joi.number().integer().min(100).optional(),
+  client_data_mode: Joi.string().valid('redundant', 'disjoint').optional(),
+  client_overlap_ratio: Joi.number().min(0).max(0.99).optional(),
+  aggregation_flow: Joi.string().valid('sequential_fedavg', 'standard_fedavg').optional(),
+  enable_quantization: Joi.boolean().optional(),
+  enable_byzantine_robust: Joi.boolean().optional(),
+  workflow_mode: Joi.string().valid('sentryfl', 'standard_fedavg').optional(),
+  federation_mode: Joi.string().valid('simulated', 'remote').optional(),
+  ui_config: Joi.object().optional(),
 
   // Model-specific parameters (optional)
   model_params: Joi.object()

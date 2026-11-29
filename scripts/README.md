@@ -1,15 +1,6 @@
-# SentryFL Reproducibility Scripts
+# SentryFL Reproducibility & Dataset Scripts
 
-This directory contains scripts for reproducible experiments, including dataset downloading, experiment setup, and result validation.
-
-## Table of Contents
-
-- [Quick Start](#quick-start)
-- [Scripts Overview](#scripts-overview)
-- [Dataset Download](#dataset-download)
-- [Experiment Reproduction](#experiment-reproduction)
-- [Testing Reproducibility](#testing-reproducibility)
-- [Troubleshooting](#troubleshooting)
+`scripts/` contains dataset setup (`download_datasets.py`). Research & paper scripts have been consolidated into [`documentation/scripts/`](../documentation/scripts/) and reproducibility tests into [`tests/scripts/`](../tests/scripts/).
 
 ## Quick Start
 
@@ -17,29 +8,34 @@ This directory contains scripts for reproducible experiments, including dataset 
 
 ```bash
 # 1. Test reproducibility utilities
-python scripts/test_reproducibility.py
+python tests/scripts/test_reproducibility.py
 
 # 2. Download datasets
 python scripts/download_datasets.py --dataset all --output ./data
 
 # 3. Setup all paper experiments
-python scripts/reproduce_experiments.py --all
+python documentation/scripts/reproduce_experiments.py --all
 
 # 4. Run individual experiments
 python -m sentryfl.cli train --config ./experiments/smd_baseline/config.yaml
 python -m sentryfl.cli train --config ./experiments/smd_dp_adms/config.yaml
 
 # 5. Compare results with expected values
-# See EXPECTED_RESULTS.md for reference numbers
+# See ../documentation/EXPECTED_RESULTS.md for reference numbers
 ```
 
 ## Scripts Overview
 
-| Script | Purpose | Requirements |
-|--------|---------|--------------|
-| `download_datasets.py` | Download SMD and NSL-KDD datasets | Internet connection |
-| `reproduce_experiments.py` | Setup all paper experiments | Datasets downloaded |
-| `test_reproducibility.py` | Test reproducibility utilities | None (local test) |
+| Script | Location | Purpose | Requirements |
+|--------|----------|---------|--------------|
+| `download_datasets.py` | `scripts/` | Download SMD and NSL-KDD datasets | Internet connection |
+| `reproduce_experiments.py` | `documentation/scripts/` | Setup all paper experiments | Datasets downloaded |
+| `run_paper_experiments.py` | `documentation/scripts/` | Run full paper experimental suite | Datasets downloaded |
+| `run_v2_experiments.py` | `documentation/scripts/` | Run v2 efficiency/privacy experiments | PyTorch + transformers |
+| `run_privacy_evaluation.py` | `documentation/scripts/` | Run accountant + MIA evidence report | PyTorch |
+| `generate_architecture_diagrams.py` | `documentation/scripts/` | Generate paper architecture figures | Matplotlib |
+| `generate_paper_plots.py` | `documentation/scripts/` | Plot empirical paper figures (`fig3`-`fig10`) | `results/paper_experiments/all_results.json` |
+| `test_reproducibility.py` | `tests/scripts/` | Test reproducibility utilities | None (local test) |
 
 ## Dataset Download
 
@@ -114,19 +110,19 @@ python scripts/download_datasets.py --dataset all --output ./data --verify-only
 
 ```bash
 # Setup all paper experiments
-python scripts/reproduce_experiments.py --all
+python documentation/scripts/reproduce_experiments.py --all
 
 # Setup specific experiment
-python scripts/reproduce_experiments.py --experiment smd_baseline
+python documentation/scripts/reproduce_experiments.py --experiment smd_baseline
 
 # Quick test (reduced epochs)
-python scripts/reproduce_experiments.py --all --quick
+python documentation/scripts/reproduce_experiments.py --all --quick
 
 # Use custom seed
-python scripts/reproduce_experiments.py --all --seed 123
+python documentation/scripts/reproduce_experiments.py --all --seed 123
 
 # Verify system and datasets only
-python scripts/reproduce_experiments.py --verify-only
+python documentation/scripts/reproduce_experiments.py --verify-only
 ```
 
 **Parameters**:
@@ -177,7 +173,7 @@ python scripts/reproduce_experiments.py --verify-only
 
 ```bash
 # 1. Setup all experiments
-python scripts/reproduce_experiments.py --all
+python documentation/scripts/reproduce_experiments.py --all
 
 # 2. Review configurations
 cat ./experiments/smd_dp_adms/config.yaml
@@ -210,7 +206,7 @@ python -m sentryfl.cli compare \
 
 ```bash
 # Run all tests
-python scripts/test_reproducibility.py
+python tests/scripts/test_reproducibility.py
 ```
 
 **Expected Output**:
@@ -267,8 +263,8 @@ Reproducibility utilities are working correctly!
 
 Next steps:
   1. Use scripts/download_datasets.py to download datasets
-  2. Use scripts/reproduce_experiments.py to setup experiments
-  3. Review EXPECTED_RESULTS.md for reference performance numbers
+  2. Use documentation/scripts/reproduce_experiments.py to setup experiments
+  3. Review documentation/EXPECTED_RESULTS.md for reference performance numbers
 ```
 
 ---
@@ -292,10 +288,10 @@ Before running experiments, ensure:
 python scripts/download_datasets.py --verify-only
 
 # Test reproducibility
-python scripts/test_reproducibility.py
+python tests/scripts/test_reproducibility.py
 
 # Verify system
-python scripts/reproduce_experiments.py --verify-only
+python documentation/scripts/reproduce_experiments.py --verify-only
 ```
 
 ---
@@ -340,7 +336,7 @@ repro_manager = log_experiment_start(
 **Solution**:
 ```bash
 # Compare your system with expected
-python scripts/reproduce_experiments.py --verify-only
+python documentation/scripts/reproduce_experiments.py --verify-only
 
 # Check library versions
 pip list | grep -E "torch|numpy|opacus|transformers"
@@ -405,13 +401,13 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 - NSL-KDD Baseline (50 rounds): ~32 minutes
 - NSL-KDD DP+ADMS (50 rounds): ~35 minutes
 
-See [EXPECTED_RESULTS.md](../EXPECTED_RESULTS.md) for detailed performance benchmarks.
+See [EXPECTED_RESULTS.md](../documentation/EXPECTED_RESULTS.md) for detailed performance benchmarks.
 
 ---
 
 ## Additional Resources
 
-- **EXPECTED_RESULTS.md**: Reference performance numbers and variance
+- **documentation/EXPECTED_RESULTS.md**: Reference performance numbers and variance
 - **DATASETS.md**: Dataset details and manual download instructions
 - **HYPERPARAMETERS.md**: Hyperparameter tuning guidelines
 - **TROUBLESHOOTING.md**: Common issues and solutions

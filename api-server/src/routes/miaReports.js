@@ -61,7 +61,7 @@ async function resolveExperimentExists(experimentId) {
 
 async function computeMiaReportPayload(experimentId, experiment) {
   try {
-    const evalRes = await axiosClient.post(`/train/${experimentId}/mia/evaluate`, {}, { timeout: 60000 });
+    const evalRes = await axiosClient.post(`/train/${experimentId}/mia/evaluate`, {}, { timeout: 120000 });
     if (evalRes?.data) {
       return evalRes.data;
     }

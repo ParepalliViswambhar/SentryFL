@@ -163,6 +163,8 @@ const ClientWorkspace = () => {
     }
   };
 
+  const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+
   const handleUpload = async () => {
     if (!expId || !selectedFile) return;
 
@@ -176,13 +178,13 @@ const ClientWorkspace = () => {
     reader.onload = async () => {
       try {
         const base64Data = reader.result.split(',')[1];
+        const effectiveClientId = clientId.trim() || currentUser?.username || 'client_remote';
         const payload = {
-          client_id: clientId.trim() || currentUser?.username || 'client_remote',
+          client_id: effectiveClientId,
           num_samples: Math.max(1, parseInt(numSamples, 10) || 100),
           update_base64: base64Data,
           metrics: {
-            loss: 0.05,
-            client_id: clientId.trim() || currentUser?.username || 'client_remote',
+            client_id: effectiveClientId,
           },
           auto_aggregate: true,
         };
@@ -265,11 +267,15 @@ const ClientWorkspace = () => {
 
       {/* Overview Stat Tiles */}
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: 'repeat(2, 1fr)', md: 'repeat(4, 1fr)' }, mb: 3 }}>
-        <StatTile label="Architecture" value="DECOUPLED" hint="Separate Client & Server Systems" accent="info" />
+        <StatTile label="Architecture" value="DECOUPLED" hint="Separate Client & Server Hosts" accent="info" />
         <StatTile label="Private Data" value="LOCAL ONLY" hint="Zero sensitive raw records transmitted" accent="success" />
         <StatTile label="Current Global Model" value={activeExperiment ? `Round ${currentRound}` : '—'} hint="Shared across all clients" accent="primary" />
         <StatTile label="Payload Transferred" value={latestCommRecord?.round_upload_bytes ? `${(latestCommRecord.round_upload_bytes / 1024).toFixed(1)} KiB` : 'Weights only'} hint="Only model parameters uploaded" accent="warning" />
       </Box>
+
+      <Alert severity="info" icon={<ShieldRoundedIcon />} sx={{ mb: 3 }}>
+        <strong>Separate Client &amp; Admin Server Boundary:</strong> You are on the Client Edge Workspace. Model inference, dataset loading, and local finetuning run strictly inside your client host/server — the Admin server <strong>cannot monitor your local training process or access your private dataset</strong>. Admin visibility begins only when you choose to upload your trained weight update.
+      </Alert>
 
       <Stack spacing={3}>
         {/* Experiment Selector if multiple exist */}
@@ -396,14 +402,19 @@ const ClientWorkspace = () => {
                     python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py
                   </div>
                   <br />
-                  <div># Option A — Use global model directly for local anomaly detection:</div>
+                  <div># Option A — Use downloaded global model directly for local anomaly detection:</div>
                   <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client.py predict --model {expId || '<EXP_ID>'}-global-model.pt --data private_telemetry.csv
+                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode predict --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv
                   </div>
                   <br />
-                  <div># Option B — Finetune locally on private data and upload weights in one command:</div>
+                  <div># Option B — Finetune locally on private data only (no upload; then upload .pt in Step 3):</div>
                   <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client.py auto --server http://localhost --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 2
+                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv --epochs 2 --no-upload --out {expId ? String(expId).slice(0, 8) : '<EXP>'}-update.pt
+                  </div>
+                  <br />
+                  <div># Option C — Finetune locally on private data and upload weights automatically:</div>
+                  <div style={{ color: '#4ade80' }}>
+                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode auto --server {typeof window !== 'undefined' ? window.location.origin : 'https://<SERVER_HOST>'} --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 2
                   </div>
                 </Box>
               </Box>
@@ -505,14 +516,14 @@ const ClientWorkspace = () => {
               </Alert>
             )}
 
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ alignItems: { sm: 'center' } }}>
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} useFlexGap flexWrap="wrap" sx={{ alignItems: { sm: 'center' } }}>
               <TextField
                 label="Request Note (Optional)"
                 placeholder="e.g., Requesting MIA privacy leakage evaluation after Round upload"
                 value={miaNote}
                 onChange={(e) => setMiaNote(e.target.value)}
                 size="small"
-                fullWidth
+                sx={{ flex: '1 1 260px', minWidth: 0 }}
               />
               <Button
                 variant="outlined"
@@ -520,7 +531,7 @@ const ClientWorkspace = () => {
                 startIcon={miaReqState.status === 'loading' ? <CircularProgress size={16} /> : <SecurityRoundedIcon />}
                 onClick={handleRequestMia}
                 disabled={!expId || miaReqState.status === 'loading'}
-                sx={{ whiteSpace: 'nowrap' }}
+                sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
               >
                 Request MIA Report from Admin
               </Button>
@@ -582,7 +593,7 @@ const ClientWorkspace = () => {
                             )}
                           </Stack>
                           {reqItem.admin_note && (
-                            <Typography variant="caption" display="block" color="text.secondary" sx={{ mb: 1 }}>
+                            <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: 0.75, mb: 1.5 }}>
                               Admin ({reqItem.admin_username || 'admin'}): {reqItem.admin_note}
                             </Typography>
                           )}

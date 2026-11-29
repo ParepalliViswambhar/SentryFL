@@ -50,7 +50,7 @@ const ExperimentDetail = () => {
     dispatch(fetchExperimentById(id));
     dispatch(fetchAllMetrics(id));
     apiClient.get(`/experiments/${id}/report/data`).then(({ data }) => setRunReport(data)).catch(() => setRunReport(null));
-  }, [dispatch, id]);
+  }, [dispatch, id, experiment?.currentRound]);
 
   // All hooks must execute unconditionally before any loading/not-found return.
   const clientLedger = useMemo(() => {
@@ -148,6 +148,12 @@ const ExperimentDetail = () => {
         )}
       />
       {downloadError && <Alert severity="warning" sx={{ mb: 3 }}>{downloadError}</Alert>}
+
+      {experiment.config?.federation_mode === 'remote' && (
+        <Alert severity="info" sx={{ mb: 3 }}>
+          <strong>Remote Client Privacy Boundary:</strong> Client local training runs on separate client hosts and cannot be monitored by the Admin server while training. Admin sees participating client metrics here only after each client uploads weight updates.
+        </Alert>
+      )}
 
       {/* Live proof-of-life band: initializing / round counter / progress + elapsed heartbeat. */}
       <Panel sx={{ mb: 3 }}>
