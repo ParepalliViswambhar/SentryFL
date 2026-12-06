@@ -10,10 +10,11 @@ function pyStringLiteral(value) {
   return JSON.stringify(String(value ?? ''));
 }
 
-function buildClientScript({ experimentId, experimentName = '', serverUrl = 'http://localhost' }) {
+function buildClientScript({ experimentId, experimentName = '', serverUrl = 'http://localhost', defaultMode = '' }) {
   const safeUrl = pyStringLiteral(serverUrl);
   const safeExpId = pyStringLiteral(experimentId);
   const safeName = pyStringLiteral(experimentName || experimentId);
+  const safeMode = pyStringLiteral(defaultMode || '');
 
   const safeDocName = String(experimentName || experimentId)
     .replace(/\\/g, '\\\\')
@@ -26,12 +27,12 @@ SentryFL Interactive Edge Client
 Experiment: ${safeDocName} (${experimentId})
 
 Run this script on your own computer:
-    python sentryfl_client_${String(experimentId).slice(0, 8)}.py
+    python sentryfl_${defaultMode === 'predict' ? 'predict' : 'client'}_${String(experimentId).slice(0, 8)}.py
 
 It will ask you to log in, load your local dataset (.csv / .txt / .npy / .npz),
 and either:
-  1) Use the global model locally for anomaly detection (inference only)
-  2) Finetune the global model locally on your private dataset and upload ONLY weight updates
+  1) Use the global model locally for anomaly detection (inference only, saves .csv & .json predictions)
+  2) Finetune the global model locally on your private dataset with Gaussian DP noise and upload ONLY weight updates
   3) Run both inference + local finetuning + upload
   4) Request or view Membership Inference Attack (MIA) privacy reports from the admin
 
@@ -41,11 +42,13 @@ Requirements: pip install torch transformers numpy pandas
 
 import argparse
 import base64
+import csv
 import getpass
 import io
 import json
 import math
 import re
+import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -58,6 +61,14 @@ from torch.utils.data import DataLoader, TensorDataset
 DEFAULT_SERVER_URL = ${safeUrl}
 DEFAULT_EXPERIMENT_ID = ${safeExpId}
 DEFAULT_EXPERIMENT_NAME = ${safeName}
+DEFAULT_MODE = ${safeMode}
+ALLOW_INSECURE_TLS = False
+
+
+def _ssl_context():
+    if ALLOW_INSECURE_TLS:
+        return ssl._create_unverified_context()
+    return None
 
 
 def _http_json(method, url, token=None, body=None, timeout=180):
@@ -70,11 +81,17 @@ def _http_json(method, url, token=None, body=None, timeout=180):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {err.code} from {url}: {detail}") from err
+    except urllib.error.URLError as err:
+        if isinstance(getattr(err, "reason", None), ssl.SSLError):
+            raise RuntimeError(
+                f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
+            ) from err
+        raise
 
 
 def _http_bytes(url, token=None, timeout=180):
@@ -83,11 +100,17 @@ def _http_bytes(url, token=None, timeout=180):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             return resp.read()
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {err.code} from {url}: {detail}") from err
+    except urllib.error.URLError as err:
+        if isinstance(getattr(err, "reason", None), ssl.SSLError):
+            raise RuntimeError(
+                f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
+            ) from err
+        raise
 
 
 class StandalonePositionalEncoding(nn.Module):
@@ -268,7 +291,25 @@ def load_local_dataset(data_path, target_dim, window_size=100, stride=1):
     return torch.from_numpy(windows), raw.shape
 
 
-def run_local_inference(model, windows, batch_size=32, threshold=0.5, output_path=None):
+def generate_demo_telemetry(out_path="sample_client_telemetry.csv", rows=150):
+    rng = np.random.default_rng(42)
+    path = Path(out_path)
+    with path.open("w", encoding="utf-8") as f:
+        f.write("timestamp,cpu_usage,memory_usage,network_in,network_out,temperature\\n")
+        for i in range(rows):
+            spike = i in (30, 75, 120)
+            cpu = 98.4 if spike else float(np.clip(rng.normal(45, 9), 5, 99))
+            mem = float(np.clip(rng.normal(60, 7), 10, 95))
+            net_in = 94.2 if spike else float(np.clip(rng.exponential(15), 0, 100))
+            net_out = float(np.clip(rng.exponential(20), 0, 120))
+            temp = 83.5 if spike else float(np.clip(rng.normal(54, 4), 30, 85))
+            hh = (i // 60) % 24
+            mm = i % 60
+            f.write(f"2026-11-25 {hh:02d}:{mm:02d}:00,{cpu:.3f},{mem:.3f},{net_in:.3f},{net_out:.3f},{temp:.3f}\\n")
+    return str(path)
+
+
+def run_local_inference(model, windows, raw_rows, window_size=100, batch_size=32, threshold=0.5, output_path=None, output_csv_path=None):
     model.eval()
     scores = []
     with torch.no_grad():
@@ -276,21 +317,49 @@ def run_local_inference(model, windows, batch_size=32, threshold=0.5, output_pat
             logits = model(windows[i : i + batch_size])
             scores.extend(torch.sigmoid(logits).cpu().flatten().tolist())
     arr = np.asarray(scores, dtype=np.float32)
-    anomalies = int(np.sum(arr > threshold))
+    anomalies_arr = (arr > threshold).astype(int)
+    anomalies = int(np.sum(anomalies_arr))
+    predictions = [
+        {
+            "index": idx,
+            "start_row": idx,
+            "end_row": min(max(0, raw_rows - 1), idx + window_size - 1),
+            "anomaly_score": float(arr[idx]),
+            "is_anomaly": int(anomalies_arr[idx]),
+            "label": "Anomaly" if int(anomalies_arr[idx]) == 1 else "Normal",
+        }
+        for idx in range(len(arr))
+    ]
     summary = {
         "total_windows": len(arr),
+        "window_size": int(window_size),
+        "input_rows": int(raw_rows),
         "anomalies_detected": anomalies,
         "anomaly_rate": float(anomalies / max(1, len(arr))),
         "threshold": threshold,
         "mean_score": float(np.mean(arr)),
         "max_score": float(np.max(arr)),
+        "predictions": predictions[:100],
     }
     if output_path:
         Path(output_path).write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
+    if output_csv_path:
+        with Path(output_csv_path).open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=["index", "start_row", "end_row", "anomaly_score", "is_anomaly", "label"],
+            )
+            writer.writeheader()
+            writer.writerows(predictions)
+    return summary, predictions
 
 
-def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.001, out_path=None):
+def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.001, out_path=None, dp_sigma=0.005, dp_clip_norm=0.1):
+    initial_trainable = {
+        n: p.detach().clone().cpu()
+        for n, p in model.named_parameters()
+        if p.requires_grad
+    }
     model.train()
     labels = torch.zeros(len(windows), 1, dtype=torch.float32)
     loader = DataLoader(TensorDataset(windows, labels), batch_size=batch_size, shuffle=True)
@@ -314,8 +383,29 @@ def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.
         print(f"  Epoch {epoch}/{epochs} complete - Loss: {ep_loss / max(1, len(loader)):.4f}")
 
     final_loss = float(total_loss / max(1, batches))
-    update_state = {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad}
-    metrics = {"loss": final_loss, "final_loss": final_loss, "epochs": epochs, "num_samples": len(windows), "client_id": client_id}
+
+    # Clip delta relative to global weights & inject Gaussian DP noise before upload
+    deltas = {n: p.detach().cpu() - initial_trainable[n] for n, p in model.named_parameters() if p.requires_grad}
+    delta_l2 = math.sqrt(sum(float(t.double().pow(2).sum().item()) for t in deltas.values()))
+    clip_scale = min(1.0, dp_clip_norm / (delta_l2 + 1e-12)) if dp_clip_norm > 0 else 1.0
+    update_state = {}
+    for n, d in deltas.items():
+        clipped = d * clip_scale
+        if dp_sigma > 0:
+            clipped = clipped + torch.normal(mean=0.0, std=float(dp_sigma), size=clipped.shape)
+        update_state[n] = initial_trainable[n] + clipped
+
+    metrics = {
+        "loss": final_loss,
+        "final_loss": final_loss,
+        "epochs": epochs,
+        "num_samples": len(windows),
+        "client_id": client_id,
+        "dp_gaussian_applied": dp_sigma > 0,
+        "dp_sigma": float(dp_sigma),
+        "dp_clip_norm": float(dp_clip_norm),
+        "delta_l2_norm": float(delta_l2),
+    }
     payload = {"state_dict": update_state, "parameters": update_state, "num_samples": len(windows), "client_id": client_id, "metrics": metrics}
     out = Path(out_path or f"{client_id}-update.pt")
     torch.save(payload, out)
@@ -323,27 +413,37 @@ def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.
 
 
 def main():
+    global ALLOW_INSECURE_TLS
     parser = argparse.ArgumentParser(description="SentryFL Interactive Client")
     parser.add_argument("--server", default=None)
     parser.add_argument("--experiment", default=None)
     parser.add_argument("--username", default=None)
     parser.add_argument("--password", default=None)
     parser.add_argument("--data", default=None)
+    parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
     parser.add_argument("--model", default=None, help="Optional path to an already-downloaded global-model.pt")
     parser.add_argument("--mode", choices=["predict", "finetune", "auto", "mia"], default=None)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (auto uses 1 for short <=32-row prediction files)")
+    parser.add_argument("--threshold", type=float, default=0.5, help="Anomaly probability threshold (default 0.5)")
+    parser.add_argument("--dp-sigma", type=float, default=0.005, help="Client-side Gaussian DP noise std added to clipped deltas before upload")
+    parser.add_argument("--dp-clip", type=float, default=0.1, help="L2 clip norm for client weight update deltas")
+    parser.add_argument("--no-dp-noise", action="store_true", help="Disable client-side Gaussian noise before upload")
     parser.add_argument("--no-upload", action="store_true", help="Save local update .pt without uploading yet")
-    parser.add_argument("--out", default=None, help="Optional output path for update .pt")
+    parser.add_argument("--out", default=None, help="Optional output path for update .pt (or predictions .json in predict mode)")
+    parser.add_argument("--out-csv", default=None, help="Optional output path for predictions .csv")
+    parser.add_argument("--insecure", action="store_true", help="Allow self-signed HTTPS certificates on local dev servers")
     args = parser.parse_args()
+    ALLOW_INSECURE_TLS = bool(args.insecure)
 
     print("=== SentryFL Interactive Edge Client ===")
     print(f"Target Experiment: {DEFAULT_EXPERIMENT_NAME} ({DEFAULT_EXPERIMENT_ID})")
     print("CLIENT BOUNDARY: Training runs strictly on your client server/host.")
     print("Admin CANNOT monitor your raw data or local training steps.\\n")
 
-    mode = args.mode
+    mode = args.mode or (DEFAULT_MODE if DEFAULT_MODE else None)
     local_only_predict = mode == "predict" and bool(args.model) and Path(args.model).exists()
     local_only_finetune = mode == "finetune" and args.no_upload and bool(args.model) and Path(args.model).exists()
 
@@ -383,9 +483,16 @@ def main():
         return
 
     data_path = args.data
+    if not data_path and getattr(args, "demo_data", False):
+        data_path = str(generate_demo_telemetry())
+
     while not data_path or not Path(data_path).exists():
-        data_path = input("\\nLoad your local dataset (path to .csv, .txt, .npy, or .npz): ").strip().strip('"').strip("'")
-        if not Path(data_path).exists():
+        raw_input = input("\\nLoad your local dataset (path to .csv, .txt, .npy, .npz, or type 'demo'): ").strip().strip('"').strip("'")
+        if raw_input.lower() == "demo":
+            data_path = str(generate_demo_telemetry())
+            break
+        data_path = raw_input
+        if not data_path or not Path(data_path).exists():
             print(f"File not found: {data_path}")
 
     if args.model and Path(args.model).exists():
@@ -401,18 +508,47 @@ def main():
     model, input_dim, current_round = load_global_model(model_file)
     print(f"Loaded global model Round {current_round} ({len(model_bytes):,} bytes, input_dim={input_dim}).")
 
-    windows, raw_shape = load_local_dataset(data_path, target_dim=input_dim)
-    print(f"Loaded local dataset {raw_shape[0]} rows x {raw_shape[1]} features -> {len(windows)} local windows.")
+    probe_ws = args.window_size
+    if probe_ws is None:
+        _, probe_shape = load_local_dataset(data_path, target_dim=input_dim, window_size=1)
+        probe_ws = 1 if (mode == "predict" and probe_shape[0] <= 32) else 100
+
+    windows, raw_shape = load_local_dataset(data_path, target_dim=input_dim, window_size=probe_ws)
+    print(f"Loaded local dataset {raw_shape[0]} rows x {raw_shape[1]} features -> {len(windows)} local windows (window_size={probe_ws}).")
 
     if mode in ("predict", "auto"):
-        pred_out = f"{username}-{exp_id[:8]}-predictions.json"
-        pred = run_local_inference(model, windows, batch_size=args.batch_size, output_path=pred_out)
-        print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}) -> {pred_out}")
+        pred_json = args.out if (mode == "predict" and args.out) else f"{username}-{exp_id[:8]}-predictions.json"
+        pred_csv = args.out_csv or f"{username}-{exp_id[:8]}-predictions.csv"
+        pred, pred_rows = run_local_inference(
+            model,
+            windows,
+            raw_rows=raw_shape[0],
+            window_size=probe_ws,
+            batch_size=args.batch_size,
+            threshold=args.threshold,
+            output_path=pred_json,
+            output_csv_path=pred_csv,
+        )
+        print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}) -> {pred_csv}, {pred_json}")
+        if len(pred_rows) <= 25:
+            for pr in pred_rows:
+                print(f"  Row {pr['index'] + 1}: score={pr['anomaly_score']:.4f} -> {pr['label']}")
 
     if mode in ("finetune", "auto"):
-        print(f"[Finetune] Training locally on private data for {args.epochs} epochs (admin cannot monitor this step)...")
-        upd_file, metrics = run_local_finetune(model, windows, username, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, out_path=args.out)
-        print(f"[Finetune] Saved update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f})")
+        effective_sigma = 0.0 if args.no_dp_noise else float(args.dp_sigma)
+        print(f"[Finetune] Training locally on private data for {args.epochs} epochs (DP sigma={effective_sigma}, clip={args.dp_clip}; admin cannot monitor)...")
+        upd_file, metrics = run_local_finetune(
+            model,
+            windows,
+            username,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            out_path=(None if mode == "predict" else args.out),
+            dp_sigma=effective_sigma,
+            dp_clip_norm=float(args.dp_clip),
+        )
+        print(f"[Finetune] Saved Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, dp_sigma={effective_sigma})")
         if args.no_upload or not token:
             print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in the Client Workspace UI or rerun without --no-upload.")
             return

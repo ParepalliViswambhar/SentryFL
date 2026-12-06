@@ -135,7 +135,10 @@ class ExperimentRunner:
                     weights_payload = {
                         "experiment_id": self.experiment_id,
                         "round": self.current_round,
-                        "state_dict": {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()},
+                        "state_dict": {
+                            name: tensor.detach().cpu() if isinstance(tensor, torch.Tensor) else tensor
+                            for name, tensor in model.state_dict().items()
+                        },
                     }
                     weights_tmp = state_dir / "global_model.pt.tmp"
                     torch.save(weights_payload, weights_tmp)
@@ -535,6 +538,23 @@ class ExperimentRunner:
         if self.start_time is not None:
             end = self.end_time if self.end_time is not None else time.time()
             duration = end - self.start_time
+        latest_privacy = {}
+        for item in reversed(history):
+            priv_entries = item.get("metrics", {}).get("privacy", [])
+            if priv_entries:
+                latest_privacy = priv_entries[-1]
+                break
+        derived_mia = result_report.get("mia")
+        if not derived_mia and latest_privacy.get("mia_success_rate") is not None:
+            rate = float(latest_privacy["mia_success_rate"])
+            derived_mia = {
+                "status": "measured",
+                "mia_success_rate": rate,
+                "mia_auc": latest_privacy.get("mia_auc"),
+                "chance_baseline": 0.5,
+                "privacy_leakage": max(0.0, rate - 0.5),
+                "leakage_severity": "HIGH" if rate > 0.6 else ("MEDIUM" if rate > 0.55 else "LOW"),
+            }
         return {
             "experiment_id": self.experiment_id,
             "status": status.status,
@@ -557,11 +577,11 @@ class ExperimentRunner:
             "evidence_status": "measured" if history else "experimentally_unverified",
             "evidence": result_report.get("evidence", []),
             "limitations": result_report.get("limitations", []),
-            "privacy": result_report.get("privacy", {}),
-            "mia": result_report.get("mia", {
+            "privacy": result_report.get("privacy", latest_privacy),
+            "mia": derived_mia or {
                 "status": "experimentally_unverified",
                 "results": None,
-            }),
+            },
         }
 
     def _ensure_trainer(self) -> MainTrainer:
@@ -680,7 +700,10 @@ class ExperimentRunner:
                 "experiment_id": self.experiment_id,
                 "round": self.current_round,
                 "config": self.config.model_dump() if hasattr(self.config, "model_dump") else {},
-                "state_dict": {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()},
+                "state_dict": {
+                    name: tensor.detach().cpu() if isinstance(tensor, torch.Tensor) else tensor
+                    for name, tensor in model.state_dict().items()
+                },
             }
             buffer = io.BytesIO()
             torch.save(payload, buffer)
@@ -703,7 +726,6 @@ class ExperimentRunner:
                         tmp_pt.replace(model_path)
                     except Exception as exc:
                         logger.warning("Failed to persist initial model artifact for %s: %s", self.experiment_id, exc)
-        return artifact_bytes
         return artifact_bytes
 
     def _record_aggregated_round(
@@ -799,6 +821,13 @@ class ExperimentRunner:
             self.current_round = round_num
             self._cached_artifact_round = None
             self._cached_artifact_bytes = None
+            if (
+                getattr(self.config, "federation_mode", "simulated") == "remote"
+                and getattr(self.config, "num_rounds", 0) > 0
+                and round_num >= self.config.num_rounds
+            ):
+                self.status = "completed"
+                self.end_time = now_ts
             self.metrics_history.append({
                 "experiment_id": self.experiment_id,
                 "round_number": round_num,
@@ -814,6 +843,8 @@ class ExperimentRunner:
             "round_entry": round_entry,
             "privacy_entry": privacy_entry,
             "comm_entry": comm_entry,
+            "status": self.status,
+            "end_time": self.end_time,
         }
 
     async def async_emit_upload_updates(self, recorded: Dict[str, Any]) -> None:
@@ -822,6 +853,7 @@ class ExperimentRunner:
             return
         round_entry = recorded.get("round_entry", {})
         privacy_entry = recorded.get("privacy_entry", {})
+        run_status = recorded.get("status", self.status)
         now_ts = round_entry.get("timestamp", time.time())
         events = [
             {
@@ -845,9 +877,11 @@ class ExperimentRunner:
                 "experiment_id": self.experiment_id,
                 "metricType": "experiment_status_change",
                 "data": {
-                    "status": "running",
+                    "status": run_status,
+                    "message": "Remote federation rounds completed" if run_status == "completed" else None,
                     "currentRound": round_entry.get("round"),
                     "totalRounds": round_entry.get("totalRounds"),
+                    "endTime": recorded.get("end_time"),
                 },
                 "timestamp": now_ts,
             },
@@ -930,6 +964,7 @@ class ExperimentRunner:
             )
             result["status"] = "aggregated"
             result["round"] = self.current_round
+            result["experiment_status"] = self.status
             result["aggregation_stats"] = agg_stats
             result["_recorded_event"] = recorded
 
@@ -976,6 +1011,7 @@ class ExperimentRunner:
             "experiment_id": self.experiment_id,
             "status": "aggregated",
             "round": self.current_round,
+            "experiment_status": self.status,
             "stats": agg_stats,
             "_recorded_event": recorded,
         }
@@ -991,7 +1027,7 @@ class ExperimentRunner:
             "protocol": "unavailable",
         }
         if self.trainer is not None and hasattr(self.trainer, "_measure_live_mia") and server is not None:
-            mia_metrics = self.trainer._measure_live_mia(self.current_round, max_samples=32)
+            mia_metrics = self.trainer._measure_live_mia(self.current_round, max_samples=256)
 
         with self._lock:
             history = list(self.metrics_history)

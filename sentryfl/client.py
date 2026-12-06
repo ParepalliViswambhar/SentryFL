@@ -234,13 +234,26 @@ class SentryFLClient:
             if isinstance(raw_data, np.lib.npyio.NpzFile):
                 raw_data = raw_data[raw_data.files[0]]
         else:
-            # Load CSV or space-separated text
+            # Load CSV or space-separated text (preserve first row unless header strings)
             try:
                 import pandas as pd
-                df = pd.read_csv(path, sep=None, engine="python")
-                # Drop non-numeric columns
-                numeric_cols = df.select_dtypes(include=[np.number]).columns
-                raw_data = df[numeric_cols].values
+                df_raw = pd.read_csv(path, sep=None, engine="python", header=None)
+                if len(df_raw) > 1:
+                    first_row_numeric = pd.to_numeric(df_raw.iloc[0], errors="coerce")
+                    if first_row_numeric.isna().all():
+                        df_raw = df_raw.iloc[1:].reset_index(drop=True)
+                numeric_cols = []
+                for col in df_raw.columns:
+                    converted = pd.to_numeric(df_raw[col], errors="coerce")
+                    if not converted.isna().all():
+                        numeric_cols.append(converted.values)
+                raw_data = (
+                    np.column_stack(numeric_cols).astype(np.float32)
+                    if numeric_cols
+                    else np.empty((0, 0), dtype=np.float32)
+                )
+                if raw_data.size == 0:
+                    raise ValueError(f"No numeric columns found in {path}")
             except Exception:
                 raw_data = np.loadtxt(path, delimiter=None)
 
@@ -250,7 +263,10 @@ class SentryFLClient:
         # Impute NaNs and normalize
         nan_mask = np.isnan(raw_data)
         if nan_mask.any():
-            raw_data[nan_mask] = np.nanmean(raw_data, axis=0)
+            col_means = np.nanmean(raw_data, axis=0)
+            col_means = np.where(np.isnan(col_means), 0.0, col_means)
+            inds = np.where(nan_mask)
+            raw_data[inds] = np.take(col_means, inds[1])
 
         mean = np.mean(raw_data, axis=0)
         std = np.std(raw_data, axis=0)
@@ -285,14 +301,35 @@ class SentryFLClient:
         logger.info(f"Materialized {len(tensor_windows)} local windows ({window_size} timesteps, {n_features} features)")
         return tensor_windows, raw_data
 
+    @staticmethod
+    def generate_sample_telemetry_csv(out_path: Union[str, Path] = "sample_client_telemetry.csv", rows: int = 150) -> Path:
+        """Create a deterministic local sample telemetry CSV with synthetic anomalies for client testing."""
+        rng = np.random.default_rng(42)
+        path = Path(out_path)
+        with path.open("w", encoding="utf-8") as f:
+            f.write("timestamp,cpu_usage,memory_usage,network_in,network_out,temperature\n")
+            for i in range(rows):
+                spike = i in (30, 75, 120)
+                cpu = 98.4 if spike else float(np.clip(rng.normal(45, 9), 5, 99))
+                mem = float(np.clip(rng.normal(60, 7), 10, 95))
+                net_in = 94.2 if spike else float(np.clip(rng.exponential(15), 0, 100))
+                net_out = float(np.clip(rng.exponential(20), 0, 120))
+                temp = 83.5 if spike else float(np.clip(rng.normal(54, 4), 30, 85))
+                hh = (i // 60) % 24
+                mm = i % 60
+                f.write(f"2026-11-25 {hh:02d}:{mm:02d}:00,{cpu:.3f},{mem:.3f},{net_in:.3f},{net_out:.3f},{temp:.3f}\n")
+        logger.info(f"Generated sample telemetry CSV ({rows} rows) -> {path}")
+        return path
+
     def predict_local(
         self,
         data_path: Union[str, Path],
         model_path: Optional[Union[str, Path]] = None,
-        window_size: int = 100,
+        window_size: Optional[int] = None,
         batch_size: int = 32,
         threshold: float = 0.5,
         output_path: Optional[str] = None,
+        output_csv_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Perform anomaly detection locally on the client's machine.
@@ -303,9 +340,24 @@ class SentryFLClient:
                 raise ValueError("Must provide model_path or call load_model() first.")
             self.load_model(model_path)
 
-        windows, raw_data = self.load_timeseries_data(
-            data_path, window_size=window_size, target_dim=self.model_input_dim
-        )
+        resolved_ws = window_size
+        if resolved_ws is None:
+            probe_w, probe_raw = self.load_timeseries_data(
+                data_path, window_size=1, target_dim=self.model_input_dim
+            )
+            if len(probe_raw) <= 32:
+                windows, raw_data = probe_w, probe_raw
+                resolved_ws = 1
+            else:
+                resolved_ws = 100
+                windows, raw_data = self.load_timeseries_data(
+                    data_path, window_size=resolved_ws, target_dim=self.model_input_dim
+                )
+        else:
+            windows, raw_data = self.load_timeseries_data(
+                data_path, window_size=resolved_ws, target_dim=self.model_input_dim
+            )
+
         self.model.eval()
 
         scores_list = []
@@ -321,8 +373,22 @@ class SentryFLClient:
         anomaly_count = int(np.sum(anomalies))
         anomaly_rate = float(anomaly_count / len(scores_arr))
 
+        predictions = [
+            {
+                "index": idx,
+                "start_row": idx,
+                "end_row": min(len(raw_data) - 1, idx + resolved_ws - 1),
+                "anomaly_score": float(scores_arr[idx]),
+                "is_anomaly": int(anomalies[idx]),
+                "label": "Anomaly" if int(anomalies[idx]) == 1 else "Normal",
+            }
+            for idx in range(len(scores_arr))
+        ]
+
         results = {
             "total_windows": len(scores_arr),
+            "window_size": int(resolved_ws),
+            "input_rows": int(len(raw_data)),
             "anomalies_detected": anomaly_count,
             "anomaly_rate": anomaly_rate,
             "threshold": threshold,
@@ -333,12 +399,27 @@ class SentryFLClient:
                 "median": float(np.median(scores_arr)),
             },
             "scores_sample": scores_arr[:100].tolist(),
+            "predictions": predictions[:100],
         }
 
         if output_path:
             out_file = Path(output_path)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.write_text(json.dumps(results, indent=2))
             logger.info(f"Anomaly detection predictions saved to {out_file}")
+
+        if output_csv_path:
+            import csv
+            csv_file = Path(output_csv_path)
+            csv_file.parent.mkdir(parents=True, exist_ok=True)
+            with csv_file.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=["index", "start_row", "end_row", "anomaly_score", "is_anomaly", "label"],
+                )
+                writer.writeheader()
+                writer.writerows(predictions)
+            logger.info(f"Prediction CSV saved to {csv_file}")
 
         logger.info(
             f"Local prediction complete: {anomaly_count}/{len(scores_arr)} anomalous windows ({anomaly_rate:.2%})"
@@ -355,15 +436,24 @@ class SentryFLClient:
         max_grad_norm: float = 1.0,
         output_update_path: Optional[str] = None,
         window_size: int = 100,
+        dp_sigma: float = 0.005,
+        dp_clip_norm: float = 0.1,
     ) -> Tuple[Path, Dict[str, Any]]:
         """
         Train locally on private data using local gradient descent.
-        Extracts updated trainable parameters / weights for aggregation.
+        Clips the update delta and injects client-side Gaussian DP noise
+        before serializing weights so membership leakage is mitigated at upload.
         """
         if self.model is None:
             if not model_path:
                 raise ValueError("Must provide model_path or call load_model() first.")
             self.load_model(model_path)
+
+        initial_trainable = {
+            name: param.detach().clone().cpu()
+            for name, param in self.model.named_parameters()
+            if param.requires_grad
+        }
 
         windows, _ = self.load_timeseries_data(
             data_path, window_size=window_size, target_dim=self.model_input_dim
@@ -408,11 +498,22 @@ class SentryFLClient:
 
         final_loss = float(total_loss / max(1, num_batches))
 
-        # Extract only trainable parameters
+        # Clip update delta and inject calibrated Gaussian noise before upload
+        deltas = {
+            name: param.detach().cpu() - initial_trainable[name]
+            for name, param in self.model.named_parameters()
+            if param.requires_grad
+        }
+        import math
+        delta_l2 = math.sqrt(sum(float(t.double().pow(2).sum().item()) for t in deltas.values()))
+        clip_scale = min(1.0, dp_clip_norm / (delta_l2 + 1e-12)) if dp_clip_norm > 0 else 1.0
+
         update_state = {}
-        for name, param in self.model.named_parameters():
-            if param.requires_grad:
-                update_state[name] = param.detach().cpu()
+        for name, delta in deltas.items():
+            clipped = delta * clip_scale
+            if dp_sigma > 0:
+                clipped = clipped + torch.normal(mean=0.0, std=float(dp_sigma), size=clipped.shape)
+            update_state[name] = initial_trainable[name] + clipped
 
         metrics = {
             "loss": final_loss,
@@ -420,6 +521,10 @@ class SentryFLClient:
             "epochs": epochs,
             "num_samples": len(windows),
             "client_id": self.client_id,
+            "dp_gaussian_applied": dp_sigma > 0,
+            "dp_sigma": float(dp_sigma),
+            "dp_clip_norm": float(dp_clip_norm),
+            "delta_l2_norm": float(delta_l2),
         }
 
         update_payload = {
@@ -431,8 +536,11 @@ class SentryFLClient:
         }
 
         out_path = Path(output_update_path or f"{self.client_id}-update.pt")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(update_payload, out_path)
-        logger.info(f"Local training complete! Update artifact saved ({out_path.stat().st_size:,} bytes) -> {out_path}")
+        logger.info(
+            f"Local training complete! Gaussian DP noise applied (sigma={dp_sigma}, clip={dp_clip_norm}) -> {out_path} ({out_path.stat().st_size:,} bytes)"
+        )
         return out_path, metrics
 
     def upload_update(
@@ -624,9 +732,13 @@ def run_interactive_wizard(
 
     data_path_str = ""
     while not data_path_str or not Path(data_path_str).exists():
-        data_path_str = input("\nLoad your local dataset (path to .csv, .txt, .npy, or .npz): ").strip().strip('"').strip("'")
+        data_path_str = input("\nLoad your local dataset (path to .csv/.txt/.npy/.npz, or type 'demo' for sample telemetry): ").strip().strip('"').strip("'")
+        if data_path_str.lower() == "demo":
+            data_path_str = str(client.generate_sample_telemetry_csv())
+            print(f"Created sample local telemetry CSV: {data_path_str}")
+            break
         if not Path(data_path_str).exists():
-            print(f"File not found: {data_path_str}. Please enter a valid local file path.")
+            print(f"File not found: {data_path_str}. Please enter a valid local file path or 'demo'.")
 
     print(f"\n[1] Downloading latest global model for experiment {exp_id}...")
     model_path = client.download_global_model(experiment_id=exp_id)
@@ -688,17 +800,24 @@ def main():
     # predict
     predict_parser = subparsers.add_parser("predict", help="Run local anomaly detection on private data")
     predict_parser.add_argument("--model", required=True, help="Path to downloaded global model (.pt)")
-    predict_parser.add_argument("--data", "--data-path", dest="data", required=True, help="Path to local private time-series data")
+    predict_parser.add_argument("--data", "--data-path", dest="data", default=None, help="Path to local private time-series data")
+    predict_parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
+    predict_parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (defaults to 1 for <=32 rows, else 100)")
     predict_parser.add_argument("--threshold", type=float, default=0.5)
     predict_parser.add_argument("--out", default=None, help="Path to save predictions JSON")
+    predict_parser.add_argument("--out-csv", default=None, help="Path to save predictions CSV")
 
     # train
     train_parser = subparsers.add_parser("train", help="Train model locally on private data")
     train_parser.add_argument("--model", required=True, help="Path to downloaded global model (.pt)")
-    train_parser.add_argument("--data", "--data-path", dest="data", required=True, help="Path to local private training data")
+    train_parser.add_argument("--data", "--data-path", dest="data", default=None, help="Path to local private training data")
+    train_parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
     train_parser.add_argument("--epochs", type=int, default=3)
     train_parser.add_argument("--batch-size", type=int, default=32)
     train_parser.add_argument("--lr", type=float, default=0.001)
+    train_parser.add_argument("--dp-sigma", type=float, default=0.005, help="Gaussian DP noise std added before upload")
+    train_parser.add_argument("--dp-clip", type=float, default=0.1, help="L2 clip norm for client weight update deltas")
+    train_parser.add_argument("--no-dp-noise", action="store_true", help="Disable client-side Gaussian noise before upload")
     train_parser.add_argument("--client-id", default="client_device")
     train_parser.add_argument("--out", default=None, help="Output file path for update.pt")
 
@@ -714,10 +833,14 @@ def main():
     auto_parser = subparsers.add_parser("auto", help="Run full loop: download -> predict -> train -> upload")
     _add_auth_args(auto_parser)
     auto_parser.add_argument("--experiment", "--experiment-id", dest="experiment", required=True)
-    auto_parser.add_argument("--data", "--data-path", dest="data", required=True, help="Path to local private data")
+    auto_parser.add_argument("--data", "--data-path", dest="data", default=None, help="Path to local private data")
+    auto_parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
     auto_parser.add_argument("--client-id", default="client_device")
     auto_parser.add_argument("--epochs", type=int, default=3)
     auto_parser.add_argument("--batch-size", type=int, default=32)
+    auto_parser.add_argument("--dp-sigma", type=float, default=0.005)
+    auto_parser.add_argument("--dp-clip", type=float, default=0.1)
+    auto_parser.add_argument("--no-dp-noise", action="store_true")
 
     # request-mia
     req_mia_parser = subparsers.add_parser("request-mia", help="Request an MIA privacy report from admin")
@@ -746,6 +869,15 @@ def main():
         auth_token=getattr(args, "token", None),
     )
 
+    if args.command in ("predict", "train", "auto"):
+        data_path = args.data
+        if not data_path and getattr(args, "demo_data", False):
+            data_path = str(client.generate_sample_telemetry_csv())
+            logger.info(f"Generated sample local telemetry CSV: {data_path}")
+        if not data_path:
+            parser.error(f"'{args.command}' requires either --data or --demo-data.")
+        args.data = data_path
+
     if args.command != "login" and not client.auth_token and getattr(args, "username", None) and getattr(args, "password", None):
         client.login(args.username, args.password)
 
@@ -758,10 +890,18 @@ def main():
         print(f"Downloaded model to: {out}")
 
     elif args.command == "predict":
-        results = client.predict_local(data_path=args.data, model_path=args.model, threshold=args.threshold, output_path=args.out)
+        results = client.predict_local(
+            data_path=args.data,
+            model_path=args.model,
+            window_size=args.window_size,
+            threshold=args.threshold,
+            output_path=args.out,
+            output_csv_path=args.out_csv,
+        )
         print(f"Results: {results['anomalies_detected']} anomalies detected ({results['anomaly_rate']:.2%})")
 
     elif args.command == "train":
+        sigma = 0.0 if args.no_dp_noise else args.dp_sigma
         out, metrics = client.train_local(
             data_path=args.data,
             model_path=args.model,
@@ -769,6 +909,8 @@ def main():
             batch_size=args.batch_size,
             learning_rate=args.lr,
             output_update_path=args.out,
+            dp_sigma=sigma,
+            dp_clip_norm=args.dp_clip,
         )
         print(f"Update saved to: {out}")
 
@@ -777,12 +919,20 @@ def main():
         print(f"Upload acknowledged by server: {res}")
 
     elif args.command == "auto":
+        sigma = 0.0 if args.no_dp_noise else args.dp_sigma
         print("[1/4] Downloading latest global model...")
         model_path = client.download_global_model(experiment_id=args.experiment)
         print("[2/4] Predicting anomalies with initial model...")
         client.predict_local(data_path=args.data, model_path=model_path, batch_size=args.batch_size)
         print("[3/4] Training model locally on private data...")
-        update_path, _ = client.train_local(data_path=args.data, model_path=model_path, epochs=args.epochs, batch_size=args.batch_size)
+        update_path, _ = client.train_local(
+            data_path=args.data,
+            model_path=model_path,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            dp_sigma=sigma,
+            dp_clip_norm=args.dp_clip,
+        )
         print("[4/4] Uploading updated weights to server...")
         res = client.upload_update(update_path=update_path, experiment_id=args.experiment, client_id=args.client_id)
         print(f"Federated round complete! Server response: {res}")

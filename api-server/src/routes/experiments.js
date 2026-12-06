@@ -268,6 +268,7 @@ router.post(
     try {
       // Forward request to Python Backend /train endpoint
       const response = await axiosClient.post('/train', {
+        experiment_id: experimentId,
         ...config,
         dataset: normalizedDataset,
         data_split: normalizedSplit,
@@ -1393,29 +1394,42 @@ router.get(
     const hostHeader = (req.get('x-forwarded-host') || req.get('host') || 'localhost').split(',')[0].trim();
     const serverUrl = `${protoHeader}://${hostHeader}`;
     const experimentName = experiment.experiment_name || experiment.config?.experiment_name || id;
+    const requestedMode = req.query.mode === 'predict' ? 'predict' : '';
     const scriptBody = buildClientScript({
       experimentId: id,
       experimentName,
       serverUrl,
+      defaultMode: requestedMode,
     });
 
     const shortId = String(id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'exp';
+    const prefix = requestedMode === 'predict' ? 'sentryfl_predict' : 'sentryfl_client';
     res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="sentryfl_client_${shortId}.py"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${prefix}_${shortId}.py"`);
     return res.status(200).send(scriptBody);
   })
 );
 
-async function syncAggregatedRoundCacheAndDb({ id, round, clientId, aggStats, req }) {
+async function syncAggregatedRoundCacheAndDb({ id, round, totalRounds, experimentStatus }) {
   const cacheKey = `experiment:${id}`;
   const existing = experimentCache.get(cacheKey);
+  const resolvedTotal = totalRounds ?? existing?.total_rounds ?? existing?.config?.num_rounds;
+  const resolvedStatus =
+    experimentStatus ||
+    (typeof resolvedTotal === 'number' && resolvedTotal > 0 && round >= resolvedTotal
+      ? 'completed'
+      : 'running');
+  const resolvedEndTime =
+    resolvedStatus === 'completed' ? (existing?.end_time || new Date().toISOString()) : undefined;
+
   if (existing && typeof round === 'number') {
     experimentCache.set(
       cacheKey,
       {
         ...existing,
-        status: 'running',
+        status: resolvedStatus,
         current_round: round,
+        ...(resolvedEndTime ? { end_time: resolvedEndTime } : {}),
         updated_at: new Date().toISOString(),
       },
       0
@@ -1426,8 +1440,9 @@ async function syncAggregatedRoundCacheAndDb({ id, round, clientId, aggStats, re
   if (!isTestEnv() && typeof round === 'number') {
     try {
       await updatePersistedExperiment(id, {
-        status: 'running',
+        status: resolvedStatus,
         current_round: round,
+        ...(resolvedEndTime ? { end_time: resolvedEndTime } : {}),
       });
     } catch (e) {
       // Non-fatal if DB row wasn't created via Node API
@@ -1624,6 +1639,8 @@ router.post(
         await syncAggregatedRoundCacheAndDb({
           id,
           round: response.data.round,
+          totalRounds: experiment?.total_rounds ?? experiment?.config?.num_rounds,
+          experimentStatus: response.data.experiment_status,
           clientId: response.data.client_id,
           aggStats: response.data.aggregation_stats,
           req,
@@ -1661,6 +1678,7 @@ router.post(
         await syncAggregatedRoundCacheAndDb({
           id,
           round: response.data.round,
+          experimentStatus: response.data.experiment_status,
           clientId: response.data.client_id,
           aggStats: response.data.aggregation_stats,
           req,
@@ -1715,6 +1733,7 @@ router.post(
         await syncAggregatedRoundCacheAndDb({
           id,
           round: response.data.round,
+          experimentStatus: response.data.experiment_status,
           clientId: 'batch',
           aggStats: response.data.stats,
           req,
@@ -1809,11 +1828,24 @@ router.post(
       // the cache in step with the live socket events (no extra Python fetch).
       const d = metricData || {};
       const TERMINAL = ['completed', 'failed', 'stopped'];
+      const toIsoTimestamp = (value) => {
+        if (!value) return new Date().toISOString();
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          return new Date(value < 1e10 ? value * 1000 : value).toISOString();
+        }
+        const parsed = new Date(value);
+        return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+      };
       switch (metricType) {
         case 'experiment_status_change':
           if (d.status) updatedData.status = d.status;
           if (d.currentRound != null) updatedData.current_round = d.currentRound;
           if (d.totalRounds != null) updatedData.total_rounds = d.totalRounds;
+          if (d.endTime != null) {
+            updatedData.end_time = toIsoTimestamp(d.endTime);
+          } else if (TERMINAL.includes(d.status) && !updatedData.end_time) {
+            updatedData.end_time = new Date().toISOString();
+          }
           break;
         case 'heartbeat':
           // Keep the cached snapshot in step with the live pulse (round/target
@@ -1845,6 +1877,7 @@ router.post(
         status: updatedData.status,
         current_round: updatedData.current_round,
         total_rounds: updatedData.total_rounds,
+        end_time: updatedData.end_time,
         error: updatedData.error,
       });
     }

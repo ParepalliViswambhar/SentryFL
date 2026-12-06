@@ -16,7 +16,9 @@ FIG_DIR = Path(__file__).resolve().parents[1] / "paper" / "figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 plt.rcParams.update({
-    "font.family": "DejaVu Sans",
+    "font.family": "Times New Roman",
+    "font.serif": ["Times New Roman"],
+    "mathtext.fontset": "stix",
     "font.size": 8.5,
     "axes.titlesize": 9.5,
     "axes.titleweight": "bold",

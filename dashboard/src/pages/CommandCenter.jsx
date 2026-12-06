@@ -48,8 +48,8 @@ const signalColor = {
   failed: 'error',
 };
 
-const Sparkline = ({ values }) => {
-  if (!values.length) return <Box className="command-sparkline-empty">awaiting telemetry</Box>;
+const Sparkline = ({ values, emptyLabel = 'awaiting telemetry' }) => {
+  if (!values.length) return <Box className="command-sparkline-empty">{emptyLabel}</Box>;
   const max = Math.max(...values);
   const min = Math.min(...values);
   const points = values
@@ -108,7 +108,10 @@ const RunCard = ({ experiment, onOpen, onPause, onResume, onStop }) => {
           <Typography className="command-eyebrow">LOSS TELEMETRY</Typography>
           <Typography className="command-run-value">{latest?.loss == null ? '—' : Number(latest.loss).toFixed(4)}</Typography>
         </Box>
-        <Sparkline values={lossValues} />
+        <Sparkline
+          values={lossValues}
+          emptyLabel={config.federation_mode === 'remote' ? 'awaiting client upload' : 'awaiting telemetry'}
+        />
         <Stack direction="row" spacing={0.25}>
           {experiment.status === 'running' && (
             <IconButton size="small" aria-label="Pause" onClick={() => onPause(experiment.id)}><PauseRoundedIcon /></IconButton>

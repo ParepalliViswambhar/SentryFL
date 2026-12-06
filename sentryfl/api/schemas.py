@@ -8,12 +8,14 @@ from pydantic import BaseModel, Field, HttpUrl
 class ExperimentConfig(BaseModel):
     """API configuration, accepting API fields and nested SentryFL overrides."""
 
+    experiment_id: Optional[str] = None
     dataset: str = Field("SMD", pattern="^(SMD|NSL-KDD)$")
     num_clients: int = Field(20, ge=1)
     clients_per_round: Optional[int] = Field(None, ge=1)
     num_rounds: int = Field(100, ge=1)
     epsilon: float = Field(1.0, gt=0)
     delta: float = Field(1e-5, gt=0, le=1)
+    clip_norm: float = Field(0.01, gt=0)
     batch_size: int = Field(32, ge=1)
     local_epochs: int = Field(1, ge=1)
     learning_rate: float = Field(0.001, gt=0)
@@ -86,6 +88,7 @@ class ExperimentConfig(BaseModel):
             "client_data_mode": self.client_data_mode,
             "client_overlap_ratio": self.client_overlap_ratio,
             "aggregation_flow": self.aggregation_flow,
+            "federation_mode": self.federation_mode,
             "partition_strategy": "non_iid" if self.data_split == "non-iid" else "iid",
             "byzantine_robust": self.enable_byzantine_robust,
         })
@@ -94,6 +97,7 @@ class ExperimentConfig(BaseModel):
             "mechanism": "dp_fedavg",
             "epsilon": self.epsilon,
             "delta": self.delta,
+            "clip_norm": self.clip_norm,
         })
         result.setdefault("experiment", {}).update({
             "workflow_mode": self.workflow_mode,

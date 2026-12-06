@@ -118,6 +118,7 @@ const Monitor = () => {
                   value={progressOf(selected)}
                   current={current}
                   total={total}
+                  federationMode={selected.config?.federation_mode}
                   start={selected.startTime}
                   end={selected.endTime}
                 />

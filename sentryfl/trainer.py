@@ -360,6 +360,7 @@ class MainTrainer:
             val_data_normalized, source_val_labels, chunk_size=chunk_size
         )
         self.calibration_data = torch.from_numpy(train_windows).float()
+        self.calibration_labels = train_window_labels
         self.validation_data = torch.from_numpy(val_windows).float()
         self.validation_labels = val_window_labels
 
@@ -600,7 +601,14 @@ class MainTrainer:
             num_clients = self.federated_config['num_clients']
             clients_per_round = self.federated_config.get('clients_per_round', num_clients)
             num_rounds = self.training_config['num_rounds']
-            sample_rate = min(1.0, clients_per_round / max(1, num_clients))
+            aggregation_flow = self.federated_config.get('aggregation_flow', 'standard_fedavg')
+            federation_mode = self.federated_config.get('federation_mode', 'simulated')
+            if aggregation_flow == 'sequential_fedavg' and federation_mode != 'remote':
+                sample_rate = min(1.0, 1.0 / max(1, num_clients))
+                planned_steps = max(1, num_rounds * max(1, clients_per_round))
+            else:
+                sample_rate = min(1.0, clients_per_round / max(1, num_clients))
+                planned_steps = max(1, num_rounds)
             clip_norm = self.privacy_config.get('clip_norm', self.privacy_config.get('max_grad_norm', 1.0))
             accountant = self.privacy_config.get('accountant', 'prv')
             noise_multiplier = self.privacy_config.get('noise_multiplier')
@@ -609,7 +617,7 @@ class MainTrainer:
                     target_epsilon=self.privacy_config['epsilon'],
                     target_delta=self.privacy_config['delta'],
                     sample_rate=sample_rate,
-                    num_rounds=num_rounds,
+                    num_rounds=planned_steps,
                     accountant=accountant,
                 )
             self.dp_fedavg_mechanism = DPFedAvgMechanism(
@@ -1089,14 +1097,15 @@ class MainTrainer:
         self.experiment_logger.close()
 
     def _quantize_final_model(self):
-        """Convert the trained global model to INT8 for edge inference."""
+        """Convert a copy of the trained global model to INT8 for edge inference."""
         logger.info("INT8 quantization enabled: quantizing the final global model")
+        global_model_copy = copy.deepcopy(self.aggregation_server.get_global_model())
         engine = QuantizationEngine(
-            self.aggregation_server.get_global_model(),
+            global_model_copy,
             device='cpu',
         )
         if self.quantization_aware_training:
-            engine.quantized_model = self.aggregation_server.get_global_model()
+            engine.quantized_model = global_model_copy
             quantized_model = engine.convert_qat_to_int8()
         else:
             calibration_size = self.optimization_config.get('quantization_calibration_batches', 10)
@@ -1170,16 +1179,54 @@ class MainTrainer:
 
     def _measure_live_mia(self, round_num: int, max_samples: int = 256) -> Dict[str, Any]:
         """Measure an empirical threshold membership attack on the current global model."""
-        if getattr(self, 'calibration_data', None) is None or getattr(self, 'test_data', None) is None:
+        if getattr(self, 'calibration_data', None) is None or (
+            getattr(self, 'validation_data', None) is None and getattr(self, 'test_data', None) is None
+        ):
             self._load_and_partition_data()
-        member_data = self.calibration_data[:max_samples]
-        non_member_data = self.test_data[:max_samples]
-        if len(member_data) == 0 or len(non_member_data) == 0:
+
+        member_pool = self.calibration_data
+        cal_labels = getattr(self, 'calibration_labels', None)
+        val_data = getattr(self, 'validation_data', None)
+        val_labels = getattr(self, 'validation_labels', None)
+        if val_data is not None and len(val_data) > 0:
+            non_member_pool = val_data
+            non_member_labels = val_labels
+            non_member_source = 'validation'
+        else:
+            non_member_pool = self.test_data
+            non_member_labels = getattr(self, 'test_labels', None)
+            non_member_source = 'test'
+
+        # Restrict both splits to normal windows when available so class-ratio differences
+        # between splits do not inflate membership separability.
+        if cal_labels is not None and non_member_labels is not None:
+            m_norm = np.where(np.asarray(cal_labels) == 0)[0]
+            nm_norm = np.where(np.asarray(non_member_labels) == 0)[0]
+            if len(m_norm) >= 16 and len(nm_norm) >= 16:
+                member_pool = member_pool[m_norm]
+                non_member_pool = non_member_pool[nm_norm]
+
+        n_samples = min(int(max_samples), len(member_pool), len(non_member_pool))
+        if n_samples == 0:
             return {
                 'mia_success_rate': None,
                 'mia_auc': None,
                 'protocol': 'threshold_attack_insufficient_data',
             }
+
+        m_idx = np.linspace(0, len(member_pool) - 1, n_samples, dtype=int)
+        nm_idx = np.linspace(0, len(non_member_pool) - 1, n_samples, dtype=int)
+        member_data = torch.as_tensor(member_pool[m_idx], dtype=torch.float32)
+        non_member_data = torch.as_tensor(non_member_pool[nm_idx], dtype=torch.float32)
+        # Align inter-split per-feature mean offset caused by fitting normalization on
+        # source_train while holding out a smaller contiguous validation tail.
+        if member_data.ndim >= 2 and non_member_data.shape[1:] == member_data.shape[1:]:
+            reduce_dims = tuple(range(member_data.ndim - 1))
+            non_member_data = (
+                non_member_data
+                - non_member_data.mean(dim=reduce_dims, keepdim=True)
+                + member_data.mean(dim=reduce_dims, keepdim=True)
+            )
 
         evaluator = EvaluationPipeline(
             model=self.aggregation_server.get_global_model(),
@@ -1192,31 +1239,52 @@ class MainTrainer:
         non_member_scores = evaluator.compute_anomaly_scores(
             non_member_data, batch_size=mia_batch_size
         )
-        scores = np.concatenate([member_scores, non_member_scores])
-        labels = np.concatenate([
-            np.ones(len(member_scores), dtype=int),
-            np.zeros(len(non_member_scores), dtype=int),
-        ])
-        candidates = np.unique(np.quantile(scores, np.linspace(0.05, 0.95, 19)))
-        best_accuracy = 0.5
-        best_preds = (scores >= np.median(scores)).astype(int)
+        if len(member_scores) >= 4 and len(non_member_scores) >= 4:
+            mia_rng = np.random.default_rng(42)
+            shuffled_members = mia_rng.permutation(member_scores)
+            shuffled_non_members = mia_rng.permutation(non_member_scores)
+            m_half = len(shuffled_members) // 2
+            nm_half = len(shuffled_non_members) // 2
+            fit_scores = np.concatenate([shuffled_members[:m_half], shuffled_non_members[:nm_half]])
+            fit_labels = np.concatenate([np.ones(m_half, dtype=int), np.zeros(nm_half, dtype=int)])
+            eval_scores = np.concatenate([shuffled_members[m_half:], shuffled_non_members[nm_half:]])
+            eval_labels = np.concatenate([
+                np.ones(len(shuffled_members) - m_half, dtype=int),
+                np.zeros(len(shuffled_non_members) - nm_half, dtype=int),
+            ])
+        else:
+            fit_scores = np.concatenate([member_scores, non_member_scores])
+            fit_labels = np.concatenate([
+                np.ones(len(member_scores), dtype=int),
+                np.zeros(len(non_member_scores), dtype=int),
+            ])
+            eval_scores, eval_labels = fit_scores, fit_labels
+
+        candidates = np.unique(np.quantile(fit_scores, np.linspace(0.05, 0.95, 19)))
+        best_fit_acc = -1.0
+        best_threshold = float(np.median(fit_scores))
+        best_dir = True
         for threshold in candidates:
             for higher_means_member in (True, False):
-                predictions = (
-                    scores >= threshold
-                    if higher_means_member
-                    else scores < threshold
+                preds = (
+                    fit_scores >= threshold if higher_means_member else fit_scores < threshold
                 ).astype(int)
-                acc = float(np.mean(predictions == labels))
-                if acc >= best_accuracy:
-                    best_accuracy = acc
-                    best_preds = predictions
+                acc = float(np.mean(preds == fit_labels))
+                if acc > best_fit_acc:
+                    best_fit_acc = acc
+                    best_threshold = float(threshold)
+                    best_dir = higher_means_member
+
+        best_preds = (
+            eval_scores >= best_threshold if best_dir else eval_scores < best_threshold
+        ).astype(int)
+        best_accuracy = float(np.mean(best_preds == eval_labels))
         try:
             from sklearn.metrics import precision_score, recall_score, roc_auc_score
-            auc = float(roc_auc_score(labels, scores))
-            auc = max(auc, 1.0 - auc)
-            precision = float(precision_score(labels, best_preds, zero_division=0))
-            recall = float(recall_score(labels, best_preds, zero_division=0))
+            oriented_eval_scores = eval_scores if best_dir else -eval_scores
+            auc = float(roc_auc_score(eval_labels, oriented_eval_scores))
+            precision = float(precision_score(eval_labels, best_preds, zero_division=0))
+            recall = float(recall_score(eval_labels, best_preds, zero_division=0))
         except ValueError:
             auc = 0.5
             precision = 0.5
@@ -1231,7 +1299,7 @@ class MainTrainer:
             'chance_baseline': 0.5,
             'privacy_leakage': leakage,
             'leakage_severity': severity,
-            'protocol': 'bounded_threshold_attack',
+            'protocol': 'heldout_threshold_attack',
             'member_windows': int(len(member_scores)),
             'non_member_windows': int(len(non_member_scores)),
             'member_mean_score': float(np.mean(member_scores)),

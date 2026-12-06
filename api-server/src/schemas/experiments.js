@@ -61,6 +61,11 @@ const experimentConfigSchema = Joi.object({
     .default(1.0)
     .description('Maximum gradient norm for clipping'),
 
+  clip_norm: Joi.number()
+    .positive()
+    .default(0.01)
+    .description('DP-FedAvg delta L2 clip norm (calibrated to parameter delta scale)'),
+
   // Training hyperparameters
   batch_size: Joi.number()
     .integer()

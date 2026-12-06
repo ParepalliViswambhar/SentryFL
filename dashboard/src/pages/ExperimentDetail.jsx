@@ -162,6 +162,7 @@ const ExperimentDetail = () => {
           value={progressOf(experiment)}
           current={current}
           total={total}
+          federationMode={experiment.config?.federation_mode}
           start={experiment.startTime}
           end={experiment.endTime}
         />

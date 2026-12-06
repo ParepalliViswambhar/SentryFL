@@ -41,5 +41,19 @@ describe('GET /api/experiments/:id/client-script', () => {
     expect(res.text).toContain(`DEFAULT_EXPERIMENT_ID = "${EXP_UUID}"`);
     expect(res.text).toContain('Load your local dataset');
     expect(res.text).toContain('run_local_finetune');
+    expect(res.text).toContain('dp_gaussian_applied');
+  });
+
+  it('returns a dedicated prediction script when mode=predict is requested', async () => {
+    const clientToken = makeToken('user-1', 'client1', 'user');
+    const res = await request(app)
+      .get(`/api/experiments/${EXP_UUID}/client-script?mode=predict`)
+      .set('Authorization', `Bearer ${clientToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toMatch(/text\/x-python/);
+    expect(res.headers['content-disposition']).toContain('sentryfl_predict_123e4567.py');
+    expect(res.text).toContain('DEFAULT_MODE = "predict"');
+    expect(res.text).toContain('--out-csv');
   });
 });

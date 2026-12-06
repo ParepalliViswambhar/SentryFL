@@ -162,13 +162,15 @@ ElapsedTime.propTypes = {
  * lands (live status, current round 0) it shows an indeterminate bar so the
  * user can see work is starting; afterwards a determinate bar with round X/Y.
  */
-export function RunProgress({ status, value = 0, current = 0, total, start, end, showElapsed = true, sx }) {
+export function RunProgress({ status, value = 0, current = 0, total, federationMode, start, end, showElapsed = true, sx }) {
   const meta = statusMeta(status);
   const barColor = meta.color === 'default' ? 'primary' : meta.color;
-  const initializing = meta.live && !current;
+  const awaitingClients = meta.live && !current && federationMode === 'remote';
+  const initializing = meta.live && !current && federationMode !== 'remote';
 
   let leftLabel;
-  if (initializing) leftLabel = 'Initializing model & data…';
+  if (awaitingClients) leftLabel = 'Awaiting remote client updates…';
+  else if (initializing) leftLabel = 'Initializing model & data…';
   else if (total) leftLabel = `Round ${current} / ${total}`;
   else if (current) leftLabel = `Round ${current}`;
   else leftLabel = meta.label;
@@ -205,6 +207,7 @@ RunProgress.propTypes = {
   value: PropTypes.number,
   current: PropTypes.number,
   total: PropTypes.number,
+  federationMode: PropTypes.string,
   start: PropTypes.oneOfType([PropTypes.number, PropTypes.string]),
   end: PropTypes.oneOfType([PropTypes.number, PropTypes.string]),
   showElapsed: PropTypes.bool,

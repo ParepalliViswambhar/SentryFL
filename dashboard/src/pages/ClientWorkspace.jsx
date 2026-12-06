@@ -130,23 +130,29 @@ const ClientWorkspace = () => {
     }
   };
 
-  const handleDownloadClientScript = async () => {
+  const handleDownloadClientScript = async (mode = '') => {
     if (!expId) return;
     setScriptStatus({ state: 'loading', message: '' });
     try {
-      const response = await apiClient.get(`/experiments/${expId}/client-script`, {
+      const query = mode === 'predict' ? '?mode=predict' : '';
+      const response = await apiClient.get(`/experiments/${expId}/client-script${query}`, {
         responseType: 'blob',
         timeout: 30000,
       });
       const url = URL.createObjectURL(response.data);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `sentryfl_client_${String(expId).slice(0, 8)}.py`;
+      const prefix = mode === 'predict' ? 'sentryfl_predict' : 'sentryfl_client';
+      const filename = `${prefix}_${String(expId).slice(0, 8)}.py`;
+      link.download = filename;
       link.click();
       URL.revokeObjectURL(url);
       setScriptStatus({
         state: 'success',
-        message: 'Downloaded standalone interactive Python client script. Run it locally to load your dataset and finetune or predict.',
+        message:
+          mode === 'predict'
+            ? `Downloaded prediction script (${filename}). Run it on your local dataset to export predictions (.csv and .json) without exposing raw records.`
+            : 'Downloaded standalone interactive Python client script. Run it locally with your own CSV or pass --demo-data for a quick sample telemetry dataset.',
       });
     } catch (err) {
       setScriptStatus({
@@ -154,6 +160,33 @@ const ClientWorkspace = () => {
         message: err.response?.data?.message || 'Unable to download client script.',
       });
     }
+  };
+
+  const handleDownloadSampleTelemetry = () => {
+    const header = 'timestamp,cpu_usage,memory_usage,network_in,network_out,temperature';
+    const lines = [header];
+    const startMs = Date.UTC(2026, 10, 25, 0, 0, 0);
+    for (let i = 0; i < 150; i += 1) {
+      const ts = new Date(startMs + i * 60000).toISOString().replace('T', ' ').slice(0, 19);
+      const spike = i === 30 || i === 75 || i === 120;
+      const cpu = spike ? 98.4 : Number((44 + Math.sin(i / 5) * 8 + (i % 7)).toFixed(2));
+      const mem = Number((58 + Math.cos(i / 6) * 6 + (i % 5)).toFixed(2));
+      const netIn = spike ? 94.2 : Number((14 + (i % 11) * 1.4).toFixed(2));
+      const netOut = Number((18 + (i % 9) * 1.6).toFixed(2));
+      const temp = spike ? 83.5 : Number((53 + Math.sin(i / 8) * 3.5).toFixed(2));
+      lines.push(`${ts},${cpu},${mem},${netIn},${netOut},${temp}`);
+    }
+    const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'sample_client_telemetry.csv';
+    link.click();
+    URL.revokeObjectURL(url);
+    setScriptStatus({
+      state: 'success',
+      message: 'Downloaded 150-row sample_client_telemetry.csv for local client prediction/finetuning.',
+    });
   };
 
   const handleFileChange = (e) => {
@@ -366,19 +399,40 @@ const ClientWorkspace = () => {
                       Client Training &amp; Inference Code (Run on your device)
                     </Typography>
                     <Typography variant="caption" color="text.secondary">
-                      Download the self-contained script pre-configured for this experiment — it prompts you to load your local CSV/NumPy dataset.
+                      Download a standalone script pre-configured for this experiment — predict anomalies to <code>.csv</code>/<code>.json</code> or finetune with Gaussian DP noise on your own CSV/NumPy dataset or <code>--demo-data</code>.
                     </Typography>
                   </Box>
-                  <Button
-                    variant="outlined"
-                    size="small"
-                    startIcon={<DownloadRoundedIcon />}
-                    onClick={handleDownloadClientScript}
-                    disabled={!activeExperiment || scriptStatus.state === 'loading'}
-                    sx={{ whiteSpace: 'nowrap' }}
-                  >
-                    {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Finetuning Script (.py)'}
-                  </Button>
+                  <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      startIcon={<DownloadRoundedIcon />}
+                      onClick={handleDownloadSampleTelemetry}
+                      sx={{ whiteSpace: 'nowrap' }}
+                    >
+                      Download Sample Telemetry (.csv)
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      startIcon={<DownloadRoundedIcon />}
+                      onClick={() => handleDownloadClientScript('predict')}
+                      disabled={!activeExperiment || scriptStatus.state === 'loading'}
+                      sx={{ whiteSpace: 'nowrap' }}
+                    >
+                      {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Prediction Script (.py)'}
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      startIcon={<DownloadRoundedIcon />}
+                      onClick={() => handleDownloadClientScript('')}
+                      disabled={!activeExperiment || scriptStatus.state === 'loading'}
+                      sx={{ whiteSpace: 'nowrap' }}
+                    >
+                      {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Finetuning Script (.py)'}
+                    </Button>
+                  </Stack>
                 </Stack>
                 {scriptStatus.message && (
                   <Alert severity={scriptStatus.state === 'error' ? 'error' : 'success'} sx={{ mb: 1.5 }}>
@@ -397,24 +451,24 @@ const ClientWorkspace = () => {
                     overflowX: 'auto',
                   }}
                 >
-                  <div># Option 0 — Interactive guided script (prompts to load your dataset &amp; choose predict/finetune):</div>
+                  <div># Option 0 — Interactive guided script (type &quot;demo&quot; at dataset prompt, or pass --demo-data):</div>
                   <div style={{ color: '#4ade80' }}>
                     python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py
                   </div>
                   <br />
-                  <div># Option A — Use downloaded global model directly for local anomaly detection:</div>
+                  <div># Option A — Run local anomaly prediction and export predictions (.csv + .json):</div>
                   <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode predict --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv
+                    python sentryfl_predict_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv --out-csv predictions.csv
                   </div>
                   <br />
-                  <div># Option B — Finetune locally on private data only (no upload; then upload .pt in Step 3):</div>
+                  <div># Option B — Finetune locally with Gaussian DP noise (no upload; then upload .pt in Step 3):</div>
                   <div style={{ color: '#4ade80' }}>
                     python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv --epochs 2 --no-upload --out {expId ? String(expId).slice(0, 8) : '<EXP>'}-update.pt
                   </div>
                   <br />
-                  <div># Option C — Finetune locally on private data and upload weights automatically:</div>
+                  <div># Option C — Finetune locally (Gaussian DP applied before upload) and upload weights automatically:</div>
                   <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode auto --server {typeof window !== 'undefined' ? window.location.origin : 'https://<SERVER_HOST>'} --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 2
+                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode auto --server http://localhost --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 2
                   </div>
                 </Box>
               </Box>

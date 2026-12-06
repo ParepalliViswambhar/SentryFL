@@ -146,6 +146,41 @@ const NewExperiment = () => {
       setMessage(err.response?.data?.message || 'Unable to delete configuration template.');
     }
   };
+  const applyDemoPreset = () => {
+    setMessage('');
+    setConfig((prev) => ({
+      ...prev,
+      experiment: {
+        ...prev.experiment,
+        name: prev.experiment.name.trim() || `Demo Run ${new Date().toLocaleTimeString()}`,
+      },
+      data: {
+        ...prev.data,
+        data_source: 'synthetic',
+        max_train_rows: 1000,
+        max_test_rows: 200,
+        window_size: 100,
+        stride: 1,
+      },
+      model: {
+        ...prev.model,
+        hidden_dim: 128,
+      },
+      training: {
+        ...prev.training,
+        num_rounds: 5,
+        local_epochs: 1,
+        batch_size: 16,
+      },
+      federated: {
+        ...prev.federated,
+        num_clients: 3,
+        clients_per_round: prev.federated.federation_mode === 'remote' ? 1 : 3,
+      },
+    }));
+    setMessage('Loaded 5-round quick demo preset (3 clients, hidden_dim=128).');
+  };
+
   return (
     <Box>
       <PageHeader
@@ -168,7 +203,13 @@ const NewExperiment = () => {
         <Box><Typography variant="h6">Dataset and model</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}><TextField select label="Dataset" value={config.data.dataset} onChange={(e) => setConfig(update(config, 'data', 'dataset', e.target.value))} fullWidth><MenuItem value="SMD">SMD</MenuItem><MenuItem value="NSL-KDD">NSL-KDD</MenuItem></TextField><TextField select label="Data source" value={config.data.data_source} onChange={(e) => setConfig(update(config, 'data', 'data_source', e.target.value))} helperText={config.data.data_source === 'synthetic' ? 'Generated demo data — runs with zero setup' : 'Requires downloaded dataset files'} fullWidth><MenuItem value="synthetic">Demo (synthetic)</MenuItem><MenuItem value="real">Real dataset</MenuItem></TextField>{field('data', 'window_size', 'Window size')}{field('data', 'stride', 'Stride')}</Stack><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} mt={2}><TextField label="Train sample cap" type="number" value={config.data.max_train_rows} onChange={(e) => setConfig(update(config, 'data', 'max_train_rows', Number(e.target.value)))} slotProps={{ htmlInput: { min: 1000 } }} helperText="Minimum 1000 rows; capped to keep client simulation light" fullWidth /> <TextField label="Test sample cap" type="number" value={config.data.max_test_rows} onChange={(e) => setConfig(update(config, 'data', 'max_test_rows', Number(e.target.value)))} slotProps={{ htmlInput: { min: 200 } }} helperText="Minimum 200 rows" fullWidth /><TextField label="Backbone" value="gpt2" helperText="Fixed by the research workflow" InputProps={{ readOnly: true }} fullWidth />{field('model', 'hidden_dim', 'Hidden dimension')}{field('model', 'dropout', 'Dropout')}</Stack></Box>
         <Box><Typography variant="h6">Training and federation</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>{field('training', 'num_rounds', 'Training rounds')}{field('training', 'local_epochs', 'Local epochs')}{field('training', 'batch_size', 'Batch size')}{field('training', 'learning_rate', 'Learning rate')}</Stack><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} mt={2}>{field('federated', 'num_clients', 'Clients')}{field('federated', 'clients_per_round', 'Clients per round')}<Typography variant="body2" color="text.secondary">Bounded simulator: 20–30 clients receive separate dataset shards.</Typography><TextField select label="Client data mode" value={config.federated.client_data_mode} onChange={(e) => setConfig(update(config, 'federated', 'client_data_mode', e.target.value))} helperText="Redundant mode overlaps synthetic windows between clients" fullWidth><MenuItem value="redundant">Redundant synthetic shards</MenuItem><MenuItem value="disjoint">Disjoint shards</MenuItem></TextField>{field('federated', 'client_overlap_ratio', 'Overlap ratio')}<TextField select label="Partition strategy" value={config.federated.partition_strategy === 'non_iid' ? 'non-iid' : config.federated.partition_strategy} onChange={(e) => setConfig(update(config, 'federated', 'partition_strategy', e.target.value))} fullWidth><MenuItem value="iid">IID</MenuItem><MenuItem value="non-iid">Non-IID</MenuItem></TextField><TextField select label="Aggregation" value={config.federated.aggregation} onChange={(e) => setConfig(update(config, 'federated', 'aggregation', e.target.value))} fullWidth><MenuItem value="fedavg">FedAvg</MenuItem><MenuItem value="trimmed_mean">Trimmed mean</MenuItem></TextField></Stack></Box>
         <Box><Typography variant="h6">Privacy and efficiency</Typography><Divider sx={{ my: 1 }} /><Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ alignItems: 'center' }}><FormControlLabel control={<Switch checked={config.privacy.enabled} onChange={(e) => setConfig(update(config, 'privacy', 'enabled', e.target.checked))} />} label="Differential privacy" /><FormControlLabel control={<Switch checked={config.optimization?.quantization_enabled ?? true} onChange={(e) => setConfig(update(config, 'optimization', 'quantization_enabled', e.target.checked))} />} label="INT8 QAT" />{field('privacy', 'epsilon', 'Epsilon')}{field('privacy', 'delta', 'Delta')}{field('parameter_efficiency', 'selection_ratio', 'ADMS selection ratio')}</Stack></Box>
-        <Stack direction="row" sx={{ justifyContent: 'space-between' }}><Button type="button" onClick={saveTemplate}>Save template</Button><Button type="submit" variant="contained" disabled={status === 'loading'}>{status === 'loading' ? 'Starting...' : 'Start experiment'}</Button></Stack>
+        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' } }}>
+          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+            <Button type="button" onClick={saveTemplate}>Save template</Button>
+            <Button type="button" variant="outlined" onClick={applyDemoPreset}>Load 5-Round Demo Preset</Button>
+          </Stack>
+          <Button type="submit" variant="contained" disabled={status === 'loading'}>{status === 'loading' ? 'Starting...' : 'Start experiment'}</Button>
+        </Stack>
       </Stack></Paper>
     </Box>
   );

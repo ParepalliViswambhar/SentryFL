@@ -15,6 +15,8 @@ Usage:
 
     # 3. Local Anomaly Detection (Private data stays local!)
     python sentryfl_client.py predict --model <EXP_ID>-global-model.pt --data my_timeseries.csv
+    # Or try immediately with generated demo telemetry:
+    python sentryfl_client.py predict --model <EXP_ID>-global-model.pt --demo-data
 
     # 4. Local Training on private data
     python sentryfl_client.py train --model <EXP_ID>-global-model.pt --data my_timeseries.csv --epochs 3
@@ -23,7 +25,7 @@ Usage:
     python sentryfl_client.py upload --server http://localhost --experiment <EXP_ID> --update client_device-update.pt --username client1 --password <PASSWORD>
 
     # Or run the entire federated round in one step:
-    python sentryfl_client.py auto --server http://localhost --experiment <EXP_ID> --data my_timeseries.csv --username client1 --password <PASSWORD>
+    python sentryfl_client.py auto --server http://localhost --experiment <EXP_ID> --demo-data --username client1 --password <PASSWORD>
 """
 
 from sentryfl.client import main

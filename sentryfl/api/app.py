@@ -56,7 +56,7 @@ def create_app(
 
     @router.post("/train", response_model=ExperimentStatus, status_code=202)
     async def create_experiment(config: ExperimentConfig, background_tasks: BackgroundTasks):
-        experiment_id = str(uuid.uuid4())
+        experiment_id = config.experiment_id or str(uuid.uuid4())
         runner = factory(experiment_id, config)
         runners[experiment_id] = runner
         background_tasks.add_task(runner.start)
@@ -180,6 +180,13 @@ def create_app(
     ):
         import asyncio
         runner = _get_runner(runners, experiment_id)
+        if runner.status in ("paused", "stopped", "failed") or (
+            runner.status == "completed" and getattr(runner.config, "federation_mode", "simulated") == "remote"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Experiment is currently '{runner.status}' and not accepting model updates",
+            )
         token = authorization.removeprefix("Bearer ").strip() if authorization else ""
         if remote_clients.enabled and not remote_clients.authorize(experiment_id, request.client_id, token):
             raise HTTPException(status_code=401, detail="invalid remote client token")
@@ -207,6 +214,7 @@ def create_app(
             "accepted": True,
             "round": result.get("round", runner.current_round),
             "status": result.get("status"),
+            "experiment_status": result.get("experiment_status", runner.status),
             "pending_clients": result.get("pending_clients", 0),
         })
 
@@ -217,7 +225,9 @@ def create_app(
     ):
         """Upload a locally trained client model file or update payload and aggregate weights."""
         runner = _get_runner(runners, experiment_id)
-        if runner.status in ("paused", "stopped", "failed"):
+        if runner.status in ("paused", "stopped", "failed") or (
+            runner.status == "completed" and getattr(runner.config, "federation_mode", "simulated") == "remote"
+        ):
             raise HTTPException(
                 status_code=409,
                 detail=f"Experiment is currently '{runner.status}' and not accepting model updates",
@@ -317,6 +327,7 @@ def create_app(
             "accepted": True,
             "round": result.get("round", runner.current_round),
             "status": result.get("status"),
+            "experiment_status": result.get("experiment_status", runner.status),
             "aggregation_stats": result.get("aggregation_stats", {}),
         })
 

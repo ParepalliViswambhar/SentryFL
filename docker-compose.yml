@@ -9,6 +9,7 @@ services:
       SENTRYFL_STATE_DIR: /app/.runtime_state
     volumes:
       - ./.runtime_state:/app/.runtime_state
+      - ./data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:5000/health', timeout=3)"]
       interval: 30s
