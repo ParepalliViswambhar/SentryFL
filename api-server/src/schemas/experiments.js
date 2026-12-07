@@ -110,6 +110,8 @@ const experimentConfigSchema = Joi.object({
   aggregation_flow: Joi.string().valid('sequential_fedavg', 'standard_fedavg').default('sequential_fedavg'),
   enable_quantization: Joi.boolean().default(true),
   enable_byzantine_robust: Joi.boolean().default(false),
+  validation_data_path: Joi.string().max(500).optional().allow(null, ''),
+  validation_window_size: Joi.number().integer().min(1).max(512).optional().allow(null),
   enable_knowledge_distillation: Joi.boolean().default(false),
   workflow_mode: Joi.string().valid('sentryfl', 'standard_fedavg').default('sentryfl'),
   federation_mode: Joi.string().valid('simulated', 'remote').default('simulated'),

@@ -21,6 +21,8 @@ class ExperimentConfig(BaseModel):
     learning_rate: float = Field(0.001, gt=0)
     selection_ratio: float = Field(0.05, ge=0, le=1)
     enable_byzantine_robust: bool = False
+    validation_data_path: Optional[str] = None
+    validation_window_size: Optional[int] = None
     enable_quantization: bool = True
     enable_knowledge_distillation: bool = False
     callback_url: Optional[HttpUrl] = None

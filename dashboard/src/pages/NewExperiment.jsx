@@ -36,6 +36,7 @@ const toApiConfig = (config) => ({
   aggregation_flow: config.federated.aggregation_flow,
   workflow_mode: config.workflow_mode,
   federation_mode: config.federated.federation_mode || 'remote',
+  clip_norm: (config.federated.federation_mode || 'remote') === 'remote' ? 1.0 : 0.01,
   data_split: config.federated.partition_strategy === 'non_iid' ? 'non-iid' : config.federated.partition_strategy,
   experiment_name: config.experiment.name,
   model_params: {

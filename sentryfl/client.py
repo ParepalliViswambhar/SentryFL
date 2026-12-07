@@ -11,15 +11,18 @@ without exposing sensitive data:
 
 import argparse
 import base64
+import csv
 import getpass
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
+import zlib
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -214,7 +217,212 @@ class SentryFLClient:
         return self.model
 
     @staticmethod
+    def _is_float_str(text: str) -> bool:
+        try:
+            float(text)
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _label_to_binary(text: Any) -> float:
+        s = str(text or "").strip().lower()
+        if s in ("normal", "0", "0.0", "false", "benign", "negative", "no"):
+            return 0.0
+        return 1.0
+
+    @staticmethod
+    def _compute_binary_validation(y_true: np.ndarray, scores: np.ndarray, threshold: float) -> Dict[str, Any]:
+        yt = np.asarray(y_true, dtype=int).reshape(-1)
+        yp = (np.asarray(scores, dtype=float).reshape(-1) > threshold).astype(int)
+        tp = int(np.sum((yt == 1) & (yp == 1)))
+        fp = int(np.sum((yt == 0) & (yp == 1)))
+        tn = int(np.sum((yt == 0) & (yp == 0)))
+        fn = int(np.sum((yt == 1) & (yp == 0)))
+        acc = float((tp + tn) / max(1, len(yt)))
+        prec = float(tp / max(1, tp + fp))
+        rec = float(tp / max(1, tp + fn))
+        f1 = float((2 * prec * rec) / (prec + rec)) if (prec + rec) > 0 else 0.0
+        auc = None
+        if len(np.unique(yt)) == 2:
+            pos_s = scores[yt == 1]
+            neg_s = scores[yt == 0]
+            auc = float(np.mean((pos_s[:, None] > neg_s[None, :]).astype(float) + 0.5 * (pos_s[:, None] == neg_s[None, :]).astype(float)))
+        status = "GOOD (>=80%)" if acc >= 0.80 else ("FAIR (>=70%)" if acc >= 0.70 else "NEEDS IMPROVEMENT (<70%)")
+        return {
+            "samples": int(len(yt)),
+            "accuracy": acc,
+            "precision": prec,
+            "recall": rec,
+            "f1_score": f1,
+            "auc_roc": auc,
+            "tp": tp,
+            "fp": fp,
+            "tn": tn,
+            "fn": fn,
+            "status": status,
+        }
+
+    @classmethod
+    def load_timeseries_data_with_meta(
+        cls,
+        data_path: Union[str, Path],
+        window_size: int = 100,
+        stride: int = 1,
+        target_dim: Optional[int] = None,
+        scaler: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[torch.Tensor, np.ndarray, Optional[np.ndarray], Optional[List[str]], Dict[str, Any]]:
+        """Load local dataset preserving categorical features and optional ground-truth labels."""
+        path = Path(data_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Data file not found: {path}")
+
+        logger.info(f"Loading private client data locally from {path}...")
+        labels = None
+        label_names = None
+        if path.suffix in (".npy", ".npz"):
+            raw_data = np.load(path)
+            if isinstance(raw_data, np.lib.npyio.NpzFile):
+                raw_data = raw_data[raw_data.files[0]]
+            if raw_data.ndim == 1:
+                raw_data = raw_data.reshape(-1, 1)
+            raw_data = raw_data.astype(np.float32)
+        else:
+            rows = []
+            with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+                sample = f.read(4096)
+                f.seek(0)
+                try:
+                    delim = csv.Sniffer().sniff(sample, delimiters=",;\t| ").delimiter
+                except Exception:
+                    delim = ","
+                for row in csv.reader(f, delimiter=delim):
+                    if not row or (len(row) == 1 and not row[0].strip()) or row[0].lstrip().startswith("#"):
+                        continue
+                    rows.append([cell.strip() for cell in row])
+            if not rows:
+                try:
+                    raw_data = np.loadtxt(path, delimiter=None).astype(np.float32)
+                except Exception as exc:
+                    raise ValueError(f"Empty or unreadable data file: {path}") from exc
+            else:
+                col_count = len(rows[0])
+                header = None
+                if len(rows) > 1:
+                    first_non_num = sum(1 for c in rows[0] if c != "" and not cls._is_float_str(c))
+                    second_non_num = sum(1 for c in rows[1] if c != "" and not cls._is_float_str(c))
+                    if first_non_num > second_non_num and first_non_num >= max(1, col_count // 2):
+                        header = rows[0]
+                        rows = rows[1:]
+
+                label_col = None
+                drop_cols = set()
+                if header is not None:
+                    for idx, col_name in enumerate(header):
+                        cname = col_name.strip().lower()
+                        if cname in ("label", "labels", "attack", "target", "class", "anomaly", "is_anomaly", "y"):
+                            label_col = idx
+                            drop_cols.add(idx)
+                        elif cname in ("timestamp", "time", "date", "datetime", "difficulty", "difficulty_level"):
+                            drop_cols.add(idx)
+                elif col_count in (42, 43):
+                    col41_vals = [r[41].lower() for r in rows if len(r) > 41]
+                    if col41_vals and any((not cls._is_float_str(v)) or v == "normal" for v in col41_vals[:20]):
+                        label_col = 41
+                        drop_cols.add(41)
+                        if col_count == 43:
+                            drop_cols.add(42)
+
+                if label_col is not None:
+                    label_names = [r[label_col] if label_col < len(r) else "normal" for r in rows]
+                    labels = np.asarray([cls._label_to_binary(v) for v in label_names], dtype=np.float32)
+
+                feat_indices = [idx for idx in range(col_count) if idx not in drop_cols]
+                parsed_rows = []
+                for r in rows:
+                    vec = []
+                    for idx in feat_indices:
+                        cell = r[idx] if idx < len(r) else ""
+                        if cell == "":
+                            vec.append(float("nan"))
+                        elif cls._is_float_str(cell):
+                            vec.append(float(cell))
+                        else:
+                            vec.append((zlib.crc32(cell.encode("utf-8")) % 1000) / 500.0 - 1.0)
+                    parsed_rows.append(vec)
+                raw_data = np.asarray(parsed_rows, dtype=np.float32)
+
+        if raw_data.ndim == 1:
+            raw_data = raw_data.reshape(-1, 1)
+
+        nan_mask = np.isnan(raw_data)
+        if nan_mask.any():
+            col_means = np.nanmean(raw_data, axis=0)
+            col_means = np.where(np.isnan(col_means), 0.0, col_means)
+            inds = np.where(nan_mask)
+            raw_data[inds] = np.take(col_means, inds[1])
+
+        eff_dim = target_dim if target_dim is not None else raw_data.shape[1]
+        if raw_data.shape[1] < eff_dim:
+            pad_cols = np.zeros((raw_data.shape[0], eff_dim - raw_data.shape[1]), dtype=raw_data.dtype)
+            raw_aligned = np.hstack([raw_data, pad_cols])
+        elif raw_data.shape[1] > eff_dim:
+            raw_aligned = raw_data[:, :eff_dim]
+        else:
+            raw_aligned = raw_data
+
+        if isinstance(scaler, dict) and len(scaler.get("mean", [])) == eff_dim:
+            log_mask = np.asarray(scaler.get("log_mask", [False] * eff_dim), dtype=bool)
+            mean = np.asarray(scaler["mean"], dtype=np.float32)
+            std = np.asarray(scaler["std"], dtype=np.float32)
+        else:
+            log_mask = (raw_aligned.min(axis=0) >= 0) & (raw_aligned.max(axis=0) > 20)
+            scaled_raw = raw_aligned.copy()
+            if np.any(log_mask):
+                scaled_raw[:, log_mask] = np.log1p(np.maximum(0.0, scaled_raw[:, log_mask]))
+            mean = np.mean(scaled_raw, axis=0)
+            std = np.std(scaled_raw, axis=0)
+        std = np.where(std < 1e-6, 1.0, std)
+
+        proc = raw_aligned.copy()
+        if np.any(log_mask):
+            proc[:, log_mask] = np.log1p(np.maximum(0.0, proc[:, log_mask]))
+        normalized = ((proc - mean) / std).astype(np.float32)
+
+        fitted_scaler = {
+            "mean": mean.tolist(),
+            "std": std.tolist(),
+            "log_mask": log_mask.tolist(),
+            "window_size": int(window_size),
+            "threshold": float(scaler.get("threshold", 0.5)) if isinstance(scaler, dict) else 0.5,
+        }
+
+        n_rows, n_features = normalized.shape
+        if n_rows < window_size:
+            pad = np.zeros((window_size - n_rows, n_features), dtype=np.float32)
+            normalized = np.vstack([normalized, pad])
+            n_rows = window_size
+
+        n_windows = max(1, (n_rows - window_size) // stride + 1)
+        windows = np.empty((n_windows, window_size, n_features), dtype=np.float32)
+        win_labels = np.empty((n_windows,), dtype=np.float32) if labels is not None else None
+        win_label_names: Optional[List[str]] = [] if label_names is not None else None
+        for i in range(n_windows):
+            start = i * stride
+            windows[i] = normalized[start : start + window_size]
+            if labels is not None:
+                end_idx = min(len(labels) - 1, start + window_size - 1)
+                win_labels[i] = labels[end_idx]
+                if win_label_names is not None and label_names is not None:
+                    win_label_names.append(label_names[end_idx])
+
+        tensor_windows = torch.from_numpy(windows).float()
+        logger.info(f"Materialized {len(tensor_windows)} local windows ({window_size} timesteps, {n_features} features)")
+        return tensor_windows, raw_data, win_labels, win_label_names, fitted_scaler
+
+    @classmethod
     def load_timeseries_data(
+        cls,
         data_path: Union[str, Path],
         window_size: int = 100,
         stride: int = 1,
@@ -224,81 +432,12 @@ class SentryFLClient:
         Load local private dataset (CSV, TXT, or NPY) and convert to sliding windows.
         The data remains strictly local on the client device.
         """
-        path = Path(data_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Data file not found: {path}")
-
-        logger.info(f"Loading private client data locally from {path}...")
-        if path.suffix in (".npy", ".npz"):
-            raw_data = np.load(path)
-            if isinstance(raw_data, np.lib.npyio.NpzFile):
-                raw_data = raw_data[raw_data.files[0]]
-        else:
-            # Load CSV or space-separated text (preserve first row unless header strings)
-            try:
-                import pandas as pd
-                df_raw = pd.read_csv(path, sep=None, engine="python", header=None)
-                if len(df_raw) > 1:
-                    first_row_numeric = pd.to_numeric(df_raw.iloc[0], errors="coerce")
-                    if first_row_numeric.isna().all():
-                        df_raw = df_raw.iloc[1:].reset_index(drop=True)
-                numeric_cols = []
-                for col in df_raw.columns:
-                    converted = pd.to_numeric(df_raw[col], errors="coerce")
-                    if not converted.isna().all():
-                        numeric_cols.append(converted.values)
-                raw_data = (
-                    np.column_stack(numeric_cols).astype(np.float32)
-                    if numeric_cols
-                    else np.empty((0, 0), dtype=np.float32)
-                )
-                if raw_data.size == 0:
-                    raise ValueError(f"No numeric columns found in {path}")
-            except Exception:
-                raw_data = np.loadtxt(path, delimiter=None)
-
-        if raw_data.ndim == 1:
-            raw_data = raw_data.reshape(-1, 1)
-
-        # Impute NaNs and normalize
-        nan_mask = np.isnan(raw_data)
-        if nan_mask.any():
-            col_means = np.nanmean(raw_data, axis=0)
-            col_means = np.where(np.isnan(col_means), 0.0, col_means)
-            inds = np.where(nan_mask)
-            raw_data[inds] = np.take(col_means, inds[1])
-
-        mean = np.mean(raw_data, axis=0)
-        std = np.std(raw_data, axis=0)
-        std[std == 0] = 1.0
-        normalized = (raw_data - mean) / std
-
-        if target_dim is not None and normalized.shape[1] != target_dim:
-            src_dim = normalized.shape[1]
-            if src_dim < target_dim:
-                logger.info(f"Aligning local features from {src_dim} to model input_dim={target_dim} via zero-padding.")
-                pad_cols = np.zeros((normalized.shape[0], target_dim - src_dim), dtype=normalized.dtype)
-                normalized = np.hstack([normalized, pad_cols])
-            else:
-                logger.warning(f"Truncating local features from {src_dim} to model input_dim={target_dim}.")
-                normalized = normalized[:, :target_dim]
-
-        # Generate sliding windows
-        n_rows, n_features = normalized.shape
-        if n_rows < window_size:
-            # Pad if shorter than window
-            pad = np.zeros((window_size - n_rows, n_features))
-            normalized = np.vstack([normalized, pad])
-            n_rows = window_size
-
-        n_windows = max(1, (n_rows - window_size) // stride + 1)
-        windows = np.empty((n_windows, window_size, n_features), dtype=np.float32)
-        for i in range(n_windows):
-            start = i * stride
-            windows[i] = normalized[start : start + window_size]
-
-        tensor_windows = torch.from_numpy(windows).float()
-        logger.info(f"Materialized {len(tensor_windows)} local windows ({window_size} timesteps, {n_features} features)")
+        tensor_windows, raw_data, _, _, _ = cls.load_timeseries_data_with_meta(
+            data_path=data_path,
+            window_size=window_size,
+            stride=stride,
+            target_dim=target_dim,
+        )
         return tensor_windows, raw_data
 
     @staticmethod
@@ -327,9 +466,10 @@ class SentryFLClient:
         model_path: Optional[Union[str, Path]] = None,
         window_size: Optional[int] = None,
         batch_size: int = 32,
-        threshold: float = 0.5,
+        threshold: Optional[float] = None,
         output_path: Optional[str] = None,
         output_csv_path: Optional[str] = None,
+        scaler_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """
         Perform anomaly detection locally on the client's machine.
@@ -340,25 +480,35 @@ class SentryFLClient:
                 raise ValueError("Must provide model_path or call load_model() first.")
             self.load_model(model_path)
 
+        loaded_scaler = None
+        scaler_candidates = []
+        if scaler_path:
+            scaler_candidates.append(Path(scaler_path))
+        if self.experiment_id:
+            scaler_candidates.append(Path(f".sentryfl_scaler_{self.experiment_id[:8]}.json"))
+        if model_path:
+            scaler_candidates.append(Path(str(model_path) + ".scaler.json"))
+        for cand in scaler_candidates:
+            if cand.exists():
+                loaded_scaler = json.loads(cand.read_text(encoding="utf-8"))
+                break
+
         resolved_ws = window_size
         if resolved_ws is None:
-            probe_w, probe_raw = self.load_timeseries_data(
-                data_path, window_size=1, target_dim=self.model_input_dim
-            )
-            if len(probe_raw) <= 32:
-                windows, raw_data = probe_w, probe_raw
-                resolved_ws = 1
+            if loaded_scaler and loaded_scaler.get("window_size"):
+                resolved_ws = int(loaded_scaler["window_size"])
             else:
-                resolved_ws = 100
-                windows, raw_data = self.load_timeseries_data(
-                    data_path, window_size=resolved_ws, target_dim=self.model_input_dim
+                probe_w, probe_raw, probe_labels, _, _ = self.load_timeseries_data_with_meta(
+                    data_path, window_size=1, target_dim=self.model_input_dim
                 )
-        else:
-            windows, raw_data = self.load_timeseries_data(
-                data_path, window_size=resolved_ws, target_dim=self.model_input_dim
-            )
+                resolved_ws = 1 if (probe_labels is not None or len(probe_raw) <= 32) else 100
+
+        windows, raw_data, row_labels, row_label_names, _ = self.load_timeseries_data_with_meta(
+            data_path, window_size=resolved_ws, target_dim=self.model_input_dim, scaler=loaded_scaler
+        )
 
         self.model.eval()
+        eff_threshold = float(threshold) if threshold is not None else float((loaded_scaler or {}).get("threshold", 0.5))
 
         scores_list = []
         with torch.no_grad():
@@ -369,12 +519,14 @@ class SentryFLClient:
                 scores_list.extend(scores.tolist())
 
         scores_arr = np.array(scores_list)
-        anomalies = (scores_arr > threshold).astype(int)
+        anomalies = (scores_arr > eff_threshold).astype(int)
         anomaly_count = int(np.sum(anomalies))
-        anomaly_rate = float(anomaly_count / len(scores_arr))
+        anomaly_rate = float(anomaly_count / max(1, len(scores_arr)))
+        has_truth = row_labels is not None and len(row_labels) == len(scores_arr)
 
-        predictions = [
-            {
+        predictions = []
+        for idx in range(len(scores_arr)):
+            row = {
                 "index": idx,
                 "start_row": idx,
                 "end_row": min(len(raw_data) - 1, idx + resolved_ws - 1),
@@ -382,8 +534,18 @@ class SentryFLClient:
                 "is_anomaly": int(anomalies[idx]),
                 "label": "Anomaly" if int(anomalies[idx]) == 1 else "Normal",
             }
-            for idx in range(len(scores_arr))
-        ]
+            if has_truth:
+                t_bin = int(row_labels[idx])
+                row["true_is_anomaly"] = t_bin
+                row["true_label"] = (
+                    row_label_names[idx]
+                    if (row_label_names and idx < len(row_label_names))
+                    else ("Anomaly" if t_bin == 1 else "Normal")
+                )
+                row["correct"] = int(int(anomalies[idx]) == t_bin)
+            predictions.append(row)
+
+        validation = self._compute_binary_validation(row_labels, scores_arr, eff_threshold) if has_truth else None
 
         results = {
             "total_windows": len(scores_arr),
@@ -391,13 +553,14 @@ class SentryFLClient:
             "input_rows": int(len(raw_data)),
             "anomalies_detected": anomaly_count,
             "anomaly_rate": anomaly_rate,
-            "threshold": threshold,
+            "threshold": eff_threshold,
             "anomaly_scores_summary": {
                 "min": float(np.min(scores_arr)),
                 "max": float(np.max(scores_arr)),
                 "mean": float(np.mean(scores_arr)),
                 "median": float(np.median(scores_arr)),
             },
+            "validation": validation,
             "scores_sample": scores_arr[:100].tolist(),
             "predictions": predictions[:100],
         }
@@ -409,14 +572,13 @@ class SentryFLClient:
             logger.info(f"Anomaly detection predictions saved to {out_file}")
 
         if output_csv_path:
-            import csv
             csv_file = Path(output_csv_path)
             csv_file.parent.mkdir(parents=True, exist_ok=True)
+            fieldnames = ["index", "start_row", "end_row", "anomaly_score", "is_anomaly", "label"]
+            if has_truth:
+                fieldnames.extend(["true_is_anomaly", "true_label", "correct"])
             with csv_file.open("w", newline="", encoding="utf-8") as handle:
-                writer = csv.DictWriter(
-                    handle,
-                    fieldnames=["index", "start_row", "end_row", "anomaly_score", "is_anomaly", "label"],
-                )
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
                 writer.writeheader()
                 writer.writerows(predictions)
             logger.info(f"Prediction CSV saved to {csv_file}")
@@ -430,14 +592,16 @@ class SentryFLClient:
         self,
         data_path: Union[str, Path],
         model_path: Optional[Union[str, Path]] = None,
-        epochs: int = 3,
-        batch_size: int = 32,
-        learning_rate: float = 0.001,
+        epochs: int = 15,
+        batch_size: int = 64,
+        learning_rate: float = 0.02,
         max_grad_norm: float = 1.0,
         output_update_path: Optional[str] = None,
-        window_size: int = 100,
+        window_size: Optional[int] = None,
         dp_sigma: float = 0.005,
-        dp_clip_norm: float = 0.1,
+        dp_clip_norm: float = 1.0,
+        train_scope: str = "head",
+        scaler_path: Optional[Union[str, Path]] = None,
     ) -> Tuple[Path, Dict[str, Any]]:
         """
         Train locally on private data using local gradient descent.
@@ -449,52 +613,126 @@ class SentryFLClient:
                 raise ValueError("Must provide model_path or call load_model() first.")
             self.load_model(model_path)
 
+        if train_scope == "head":
+            head_params = [n for n, _ in self.model.named_parameters() if n.startswith("head.")]
+            if head_params:
+                for n, p in self.model.named_parameters():
+                    p.requires_grad = n.startswith("head.")
+
         initial_trainable = {
             name: param.detach().clone().cpu()
             for name, param in self.model.named_parameters()
             if param.requires_grad
         }
 
-        windows, _ = self.load_timeseries_data(
-            data_path, window_size=window_size, target_dim=self.model_input_dim
-        )
-        self.model.train()
+        eff_ws = window_size
+        if eff_ws is None:
+            _, _, probe_labels, _, _ = self.load_timeseries_data_with_meta(
+                data_path, window_size=1, target_dim=self.model_input_dim
+            )
+            eff_ws = 1 if probe_labels is not None else 100
 
-        # Dummy self-supervised / reconstruction target
-        labels = torch.zeros(len(windows), 1, dtype=torch.float32)
-        dataset = TensorDataset(windows, labels)
-        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+        windows, _, row_labels, _, active_scaler = self.load_timeseries_data_with_meta(
+            data_path, window_size=eff_ws, target_dim=self.model_input_dim
+        )
+
+        if row_labels is not None and len(row_labels) == len(windows):
+            y_np = np.asarray(row_labels, dtype=np.float32).reshape(-1)
+            supervised = True
+        else:
+            max_z = windows.abs().amax(dim=(1, 2)).cpu().numpy()
+            pseudo = (max_z > 2.8).astype(np.float32)
+            y_np = pseudo if np.any(pseudo == 1) and np.any(pseudo == 0) else np.zeros(len(windows), dtype=np.float32)
+            supervised = False
+
+        n_total = len(windows)
+        rng = np.random.default_rng(42)
+        perm = rng.permutation(n_total)
+        if n_total >= 20:
+            val_n = max(4, int(0.2 * n_total))
+            val_idx, tr_idx = perm[:val_n], perm[val_n:]
+        else:
+            val_idx, tr_idx = perm, perm
+
+        x_tr = windows[tr_idx]
+        y_tr = torch.from_numpy(y_np[tr_idx]).unsqueeze(1).float()
+        x_val = windows[val_idx]
+        y_val = y_np[val_idx]
+
+        n_pos = float((y_tr == 1).sum().item())
+        n_neg = float((y_tr == 0).sum().item())
+        pos_weight = torch.tensor([n_neg / max(1.0, n_pos)], dtype=torch.float32) if (n_pos > 0 and n_neg > 0) else None
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+        self.model.train()
+        dataset = TensorDataset(x_tr, y_tr)
+        loader = DataLoader(dataset, batch_size=min(batch_size, len(x_tr)), shuffle=True)
 
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
-        optimizer = torch.optim.Adam(trainable_params, lr=learning_rate)
-        criterion = nn.BCEWithLogitsLoss()
+        optimizer = torch.optim.AdamW(trainable_params, lr=learning_rate, weight_decay=0.05)
 
-        logger.info(f"Starting private local training ({epochs} epochs, {len(trainable_params)} trainable tensors)...")
+        can_cache_backbone = (
+            train_scope == "head"
+            and hasattr(self.model, "backbone")
+            and hasattr(self.model, "head")
+            and not any(p.requires_grad for p in self.model.backbone.parameters())
+        )
+
+        logger.info(f"Starting private local training (scope={train_scope}, epochs={epochs}, {len(trainable_params)} trainable tensors)...")
         total_loss = 0.0
         num_batches = 0
 
-        for epoch in range(1, epochs + 1):
-            epoch_loss = 0.0
-            for batch_x, batch_y in loader:
-                batch_x = batch_x.to(self.device)
-                batch_y = batch_y.to(self.device)
+        if can_cache_backbone:
+            self.model.backbone.eval()
+            cached_feats = []
+            with torch.no_grad():
+                for b_start in range(0, len(x_tr), max(batch_size, 128)):
+                    xb = x_tr[b_start : b_start + max(batch_size, 128)].to(self.device)
+                    cached_feats.append(self.model.backbone(xb).detach().cpu())
+            feat_tensor = torch.cat(cached_feats, dim=0)
+            feat_loader = DataLoader(TensorDataset(feat_tensor, y_tr), batch_size=min(batch_size, len(feat_tensor)), shuffle=True)
+            self.model.head.train()
+            for epoch in range(1, epochs + 1):
+                epoch_loss = 0.0
+                for batch_f, batch_y in feat_loader:
+                    batch_f = batch_f.to(self.device)
+                    batch_y = batch_y.to(self.device)
+                    optimizer.zero_grad()
+                    outputs = self.model.head(batch_f)
+                    loss = criterion(outputs, batch_y)
+                    loss.backward()
+                    if max_grad_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+                    optimizer.step()
+                    epoch_loss += loss.item()
+                    num_batches += 1
+                avg_epoch_loss = epoch_loss / max(1, len(feat_loader))
+                total_loss += epoch_loss
+                if epoch in (1, max(1, epochs // 2), epochs) or epochs <= 5:
+                    logger.info(f"  Epoch {epoch}/{epochs} complete — Loss: {avg_epoch_loss:.4f}")
+        else:
+            for epoch in range(1, epochs + 1):
+                epoch_loss = 0.0
+                for batch_x, batch_y in loader:
+                    batch_x = batch_x.to(self.device)
+                    batch_y = batch_y.to(self.device)
 
-                optimizer.zero_grad()
-                outputs = self.model(batch_x)
-                loss = criterion(outputs, batch_y)
-                loss.backward()
+                    optimizer.zero_grad()
+                    outputs = self.model(batch_x)
+                    loss = criterion(outputs, batch_y)
+                    loss.backward()
 
-                # DP clipping / gradient bound
-                if max_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+                    if max_grad_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
 
-                optimizer.step()
-                epoch_loss += loss.item()
-                num_batches += 1
+                    optimizer.step()
+                    epoch_loss += loss.item()
+                    num_batches += 1
 
-            avg_epoch_loss = epoch_loss / max(1, len(loader))
-            total_loss += epoch_loss
-            logger.info(f"  Epoch {epoch}/{epochs} complete — Loss: {avg_epoch_loss:.4f}")
+                avg_epoch_loss = epoch_loss / max(1, len(loader))
+                total_loss += epoch_loss
+                if epoch in (1, max(1, epochs // 2), epochs) or epochs <= 5:
+                    logger.info(f"  Epoch {epoch}/{epochs} complete — Loss: {avg_epoch_loss:.4f}")
 
         final_loss = float(total_loss / max(1, num_batches))
 
@@ -504,7 +742,6 @@ class SentryFLClient:
             for name, param in self.model.named_parameters()
             if param.requires_grad
         }
-        import math
         delta_l2 = math.sqrt(sum(float(t.double().pow(2).sum().item()) for t in deltas.values()))
         clip_scale = min(1.0, dp_clip_norm / (delta_l2 + 1e-12)) if dp_clip_norm > 0 else 1.0
 
@@ -515,9 +752,50 @@ class SentryFLClient:
                 clipped = clipped + torch.normal(mean=0.0, std=float(dp_sigma), size=clipped.shape)
             update_state[name] = initial_trainable[name] + clipped
 
+        # Evaluate post-DP fine-tuned weights locally on held-out 20% client validation split
+        self.model.eval()
+        with torch.no_grad():
+            sd_eval = self.model.state_dict()
+            for name, w in update_state.items():
+                sd_eval[name] = w
+            self.model.load_state_dict(sd_eval)
+            val_probs = torch.sigmoid(self.model(x_val.to(self.device))).cpu().flatten().numpy()
+
+        cal_threshold = 0.5
+        best_val = None
+        best_val_acc = -1.0
+        if len(np.unique(y_val)) == 2:
+            for th in np.linspace(0.30, 0.70, 9):
+                v_rep = self._compute_binary_validation(y_val, val_probs, float(th))
+                if v_rep["accuracy"] > best_val_acc:
+                    best_val_acc = v_rep["accuracy"]
+                    cal_threshold = float(th)
+                    best_val = v_rep
+        if best_val is None:
+            best_val = self._compute_binary_validation(y_val, val_probs, cal_threshold)
+
+        eff_scaler_path = (
+            Path(scaler_path)
+            if scaler_path
+            else (
+                Path(f".sentryfl_scaler_{self.experiment_id[:8]}.json")
+                if self.experiment_id
+                else (Path(str(model_path) + ".scaler.json") if model_path else None)
+            )
+        )
+        if eff_scaler_path is not None:
+            active_scaler["threshold"] = float(cal_threshold)
+            eff_scaler_path.write_text(json.dumps(active_scaler, indent=2), encoding="utf-8")
+
         metrics = {
             "loss": final_loss,
             "final_loss": final_loss,
+            "local_accuracy": float(best_val["accuracy"]),
+            "val_f1": float(best_val["f1_score"]),
+            "val_auc": best_val["auc_roc"],
+            "calibrated_threshold": float(cal_threshold),
+            "supervised_labels": bool(supervised),
+            "train_scope": str(train_scope),
             "epochs": epochs,
             "num_samples": len(windows),
             "client_id": self.client_id,
@@ -539,7 +817,7 @@ class SentryFLClient:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(update_payload, out_path)
         logger.info(
-            f"Local training complete! Gaussian DP noise applied (sigma={dp_sigma}, clip={dp_clip_norm}) -> {out_path} ({out_path.stat().st_size:,} bytes)"
+            f"Local training complete! Gaussian DP noise applied (sigma={dp_sigma}, clip={dp_clip_norm}, local_acc={best_val['accuracy']:.2%}) -> {out_path} ({out_path.stat().st_size:,} bytes)"
         )
         return out_path, metrics
 
@@ -802,8 +1080,9 @@ def main():
     predict_parser.add_argument("--model", required=True, help="Path to downloaded global model (.pt)")
     predict_parser.add_argument("--data", "--data-path", dest="data", default=None, help="Path to local private time-series data")
     predict_parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
-    predict_parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (defaults to 1 for <=32 rows, else 100)")
-    predict_parser.add_argument("--threshold", type=float, default=0.5)
+    predict_parser.add_argument("--scaler", default=None, help="Optional path to saved local scaler JSON")
+    predict_parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (auto uses 1 for labeled rows or <=32-row files, else 100)")
+    predict_parser.add_argument("--threshold", type=float, default=None, help="Anomaly threshold (defaults to saved scaler threshold or 0.5)")
     predict_parser.add_argument("--out", default=None, help="Path to save predictions JSON")
     predict_parser.add_argument("--out-csv", default=None, help="Path to save predictions CSV")
 
@@ -812,11 +1091,12 @@ def main():
     train_parser.add_argument("--model", required=True, help="Path to downloaded global model (.pt)")
     train_parser.add_argument("--data", "--data-path", dest="data", default=None, help="Path to local private training data")
     train_parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
-    train_parser.add_argument("--epochs", type=int, default=3)
-    train_parser.add_argument("--batch-size", type=int, default=32)
-    train_parser.add_argument("--lr", type=float, default=0.001)
+    train_parser.add_argument("--epochs", type=int, default=15)
+    train_parser.add_argument("--batch-size", type=int, default=64)
+    train_parser.add_argument("--lr", type=float, default=0.02)
+    train_parser.add_argument("--train-scope", choices=["head", "all"], default="head")
     train_parser.add_argument("--dp-sigma", type=float, default=0.005, help="Gaussian DP noise std added before upload")
-    train_parser.add_argument("--dp-clip", type=float, default=0.1, help="L2 clip norm for client weight update deltas")
+    train_parser.add_argument("--dp-clip", type=float, default=1.0, help="L2 clip norm for client weight update deltas")
     train_parser.add_argument("--no-dp-noise", action="store_true", help="Disable client-side Gaussian noise before upload")
     train_parser.add_argument("--client-id", default="client_device")
     train_parser.add_argument("--out", default=None, help="Output file path for update.pt")
@@ -836,10 +1116,12 @@ def main():
     auto_parser.add_argument("--data", "--data-path", dest="data", default=None, help="Path to local private data")
     auto_parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
     auto_parser.add_argument("--client-id", default="client_device")
-    auto_parser.add_argument("--epochs", type=int, default=3)
-    auto_parser.add_argument("--batch-size", type=int, default=32)
+    auto_parser.add_argument("--epochs", type=int, default=15)
+    auto_parser.add_argument("--batch-size", type=int, default=64)
+    auto_parser.add_argument("--lr", type=float, default=0.02)
+    auto_parser.add_argument("--train-scope", choices=["head", "all"], default="head")
     auto_parser.add_argument("--dp-sigma", type=float, default=0.005)
-    auto_parser.add_argument("--dp-clip", type=float, default=0.1)
+    auto_parser.add_argument("--dp-clip", type=float, default=1.0)
     auto_parser.add_argument("--no-dp-noise", action="store_true")
 
     # request-mia
@@ -897,8 +1179,12 @@ def main():
             threshold=args.threshold,
             output_path=args.out,
             output_csv_path=args.out_csv,
+            scaler_path=args.scaler,
         )
         print(f"Results: {results['anomalies_detected']} anomalies detected ({results['anomaly_rate']:.2%})")
+        if results.get("validation"):
+            v = results["validation"]
+            print(f"Validation: Accuracy={v['accuracy']:.2%}, F1={v['f1_score']:.3f}, Status={v['status']}")
 
     elif args.command == "train":
         sigma = 0.0 if args.no_dp_noise else args.dp_sigma
@@ -911,6 +1197,7 @@ def main():
             output_update_path=args.out,
             dp_sigma=sigma,
             dp_clip_norm=args.dp_clip,
+            train_scope=args.train_scope,
         )
         print(f"Update saved to: {out}")
 
@@ -930,8 +1217,10 @@ def main():
             model_path=model_path,
             epochs=args.epochs,
             batch_size=args.batch_size,
+            learning_rate=args.lr,
             dp_sigma=sigma,
             dp_clip_norm=args.dp_clip,
+            train_scope=args.train_scope,
         )
         print("[4/4] Uploading updated weights to server...")
         res = client.upload_update(update_path=update_path, experiment_id=args.experiment, client_id=args.client_id)

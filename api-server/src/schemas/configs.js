@@ -117,6 +117,8 @@ const configSchema = Joi.object({
   aggregation_flow: Joi.string().valid('sequential_fedavg', 'standard_fedavg').optional(),
   enable_quantization: Joi.boolean().optional(),
   enable_byzantine_robust: Joi.boolean().optional(),
+  validation_data_path: Joi.string().max(500).optional().allow(null, ''),
+  validation_window_size: Joi.number().integer().min(1).max(512).optional().allow(null),
   workflow_mode: Joi.string().valid('sentryfl', 'standard_fedavg').optional(),
   federation_mode: Joi.string().valid('simulated', 'remote').optional(),
   ui_config: Joi.object().optional(),

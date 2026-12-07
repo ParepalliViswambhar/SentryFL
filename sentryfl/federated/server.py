@@ -110,6 +110,22 @@ class AggregationServer:
         # Cache of the global (trainable) params at the start of the round, used to
         # form per-client update deltas for DP-FedAvg.
         self._round_global: Optional[Dict[str, torch.Tensor]] = None
+        self._base_global: Optional[Dict[str, torch.Tensor]] = None
+        self._trusted_anchor_delta: Optional[Dict[str, torch.Tensor]] = None
+        self._validation_data: Optional[Any] = None
+        self._validation_labels: Optional[Any] = None
+        self._validation_baseline: Optional[Dict[str, float]] = None
+        self._validation_thresholds: Dict[str, float] = {
+            "max_acc_drop": 0.03,
+            "max_auc_drop": 0.025,
+            "max_loss_ratio": 1.4,
+        }
+        self._last_round_rejected: bool = False
+        self._last_rejection_reason: Optional[str] = None
+        self._last_byzantine_diag: Dict[str, Any] = {}
+        self._last_validation_metrics: Optional[Dict[str, float]] = None
+        self._last_accepted_count: int = 0
+        self._last_round_rejected_map: Dict[str, str] = {}
 
         # Setup checkpoint directory
         self.checkpoint_dir = Path(checkpoint_dir)
@@ -165,12 +181,39 @@ class AggregationServer:
         self._round_global = {
             name: p.clone() for name, p in global_parameters.items()
         }
+        if self._base_global is None:
+            self._base_global = {
+                name: p.clone() for name, p in global_parameters.items()
+            }
 
         logger.debug(
             f"Broadcasted {len(global_parameters)} parameter tensors"
         )
 
         return global_parameters
+
+    def set_validation_guard(
+        self,
+        val_data: Any,
+        val_labels: Any,
+        max_acc_drop: float = 0.03,
+        max_auc_drop: float = 0.025,
+        max_loss_ratio: float = 1.4,
+    ) -> Optional[Dict[str, float]]:
+        """Configure a clean validation set to reject poisoned round candidates."""
+        from sentryfl.federated.poison_guard import evaluate_model_metrics
+
+        self._validation_data = val_data
+        self._validation_labels = val_labels
+        self._validation_thresholds = {
+            "max_acc_drop": float(max_acc_drop),
+            "max_auc_drop": float(max_auc_drop),
+            "max_loss_ratio": float(max_loss_ratio),
+        }
+        self._validation_baseline = evaluate_model_metrics(
+            self.global_model, val_data, val_labels, device=self.device
+        )
+        return self._validation_baseline
     
     def collect_client_updates(
         self,
@@ -336,6 +379,7 @@ class AggregationServer:
             
         Requirements: 7.3, 7.6, 7.7, 7.8, 7.10, 7.11
         """
+        prev_round = self.current_round
         self.current_round = round_num
 
         if min_clients is None:
@@ -360,6 +404,7 @@ class AggregationServer:
 
         # Check minimum client requirement
         if len(self.pending_updates) < effective_min:
+            self.current_round = prev_round
             logger.warning(
                 f"Insufficient clients for aggregation: "
                 f"{len(self.pending_updates)} < {effective_min}"
@@ -372,13 +417,24 @@ class AggregationServer:
                 'rejected_updates': dict(self.rejected_updates),
             }
 
-        # Choose aggregation method. DP-FedAvg takes precedence when configured.
-        if self.dp_fedavg is not None:
-            aggregated_params = self._dp_fedavg_aggregate()
-        elif self.use_byzantine_robust:
-            aggregated_params = self._byzantine_robust_aggregate()
-        else:
-            aggregated_params = self._fedavg_aggregate()
+        # Execute aggregation with Byzantine cohort filtering and validation rollback guard.
+        aggregated_params = self._execute_protected_aggregation(round_num=round_num)
+        if getattr(self, "_last_round_rejected", False):
+            stats = self._compute_aggregation_statistics()
+            self.current_round = prev_round
+            stats["round"] = prev_round
+            stats["attempted_round"] = round_num
+            stats["num_participating_clients"] = len(self.pending_updates)
+            stats["aggregation_method"] = (
+                "dp_fedavg"
+                if self.dp_fedavg is not None
+                else ("trimmed_mean" if self.use_byzantine_robust else "fedavg")
+            )
+            stats["status"] = "rejected_byzantine"
+            stats["byzantine_reason"] = self._last_rejection_reason
+            stats["rolled_back"] = True
+            self.pending_updates.clear()
+            return stats
         
         # Update global model and clear stale round-start reference so the next
         # round uses the updated global parameters as its baseline.
@@ -389,8 +445,16 @@ class AggregationServer:
         stats = self._compute_aggregation_statistics()
         stats['round'] = round_num
         stats['num_participating_clients'] = len(self.pending_updates)
-        stats['accepted_updates'] = len(self.pending_updates)
-        stats['rejected_updates'] = dict(self.rejected_updates)
+        stats['accepted_updates'] = (
+            getattr(self, '_last_accepted_count', len(self.pending_updates))
+            if self.use_byzantine_robust
+            else len(self.pending_updates)
+        )
+        stats['rejected_updates'] = (
+            dict(getattr(self, '_last_round_rejected_map', {}))
+            if self.use_byzantine_robust
+            else dict(self.rejected_updates)
+        )
         if self.dp_fedavg is not None:
             stats['aggregation_method'] = 'dp_fedavg'
             stats.update(getattr(self, '_last_dp_stats', {}))
@@ -483,7 +547,8 @@ class AggregationServer:
         try:
             from sentryfl.federated.byzantine_aggregator import ByzantineRobustAggregator
             
-            aggregator = ByzantineRobustAggregator(trim_ratio=0.1)
+            eff_trim = 0.25 if len(self.pending_updates) == 4 else (0.2 if len(self.pending_updates) >= 5 else 0.1)
+            aggregator = ByzantineRobustAggregator(trim_ratio=eff_trim)
             aggregated_params = aggregator.aggregate(self.pending_updates, self.device)
             
             logger.debug("Byzantine-robust aggregation complete")
@@ -591,6 +656,147 @@ class AggregationServer:
         self.global_model.load_state_dict(model_state)
         
         logger.debug("Global model updated successfully")
+
+    def _execute_protected_aggregation(self, round_num: int) -> Dict[str, torch.Tensor]:
+        """Run Byzantine cohort/anchor filtering and optional clean-validation rollback."""
+        from sentryfl.federated.poison_guard import (
+            check_validation_regression,
+            evaluate_model_metrics,
+            filter_byzantine_cohort,
+        )
+
+        self._last_round_rejected = False
+        self._last_rejection_reason = None
+        self._last_byzantine_diag = {}
+        self._last_validation_metrics = None
+        self._last_accepted_count = len(self.pending_updates)
+        self._last_round_rejected_map = {}
+
+        if not self.use_byzantine_robust:
+            if self.dp_fedavg is not None:
+                return self._dp_fedavg_aggregate()
+            return self._fedavg_aggregate()
+
+        pre_state = {
+            k: v.detach().cpu().clone() for k, v in self.global_model.state_dict().items()
+        }
+        named_pre = {
+            name: param.detach().cpu().clone()
+            for name, param in self.global_model.named_parameters()
+        }
+        ref_params = named_pre
+
+        orig_pending = dict(self.pending_updates)
+        clean_updates, rejected_map, diag = filter_byzantine_cohort(
+            orig_pending,
+            reference_params=ref_params,
+            trusted_anchor_delta=self._trusted_anchor_delta,
+        )
+        self._last_byzantine_diag = dict(diag)
+        if rejected_map:
+            self.rejected_updates.update(rejected_map)
+            self._last_round_rejected_map.update(rejected_map)
+
+        if not clean_updates:
+            self._last_round_rejected = True
+            self._last_accepted_count = 0
+            self._last_rejection_reason = "; ".join(rejected_map.values()) or "all_updates_rejected_by_byzantine_filter"
+            return pre_state
+
+        saved_budget_sd = (
+            self.privacy_budget.state_dict()
+            if (self.dp_fedavg is not None and self.privacy_budget is not None)
+            else None
+        )
+
+        self.pending_updates = clean_updates
+        try:
+            if self.dp_fedavg is not None:
+                self._round_global = {k: v.clone() for k, v in ref_params.items()}
+                aggregated_params = self._dp_fedavg_aggregate()
+            else:
+                aggregated_params = self._byzantine_robust_aggregate()
+        finally:
+            self.pending_updates = orig_pending
+
+        if self._validation_data is not None and self._validation_labels is not None:
+            baseline = self._validation_baseline
+            if baseline is None:
+                baseline = evaluate_model_metrics(
+                    self.global_model, self._validation_data, self._validation_labels, device=self.device
+                )
+            candidate_state = copy.deepcopy(pre_state)
+            for name, param in aggregated_params.items():
+                if name in candidate_state:
+                    candidate_state[name] = param.detach().cpu().clone()
+            self.global_model.load_state_dict(candidate_state)
+            candidate_metrics = evaluate_model_metrics(
+                self.global_model,
+                self._validation_data,
+                self._validation_labels,
+                device=self.device,
+                fixed_threshold=baseline.get("threshold") if isinstance(baseline, dict) else None,
+            )
+            self._last_validation_metrics = candidate_metrics
+            ok, reason = check_validation_regression(
+                baseline,
+                candidate_metrics,
+                max_acc_drop=self._validation_thresholds.get("max_acc_drop", 0.05),
+                max_auc_drop=self._validation_thresholds.get("max_auc_drop", 0.04),
+                max_loss_ratio=self._validation_thresholds.get("max_loss_ratio", 1.6),
+            )
+            if not ok:
+                self.global_model.load_state_dict(pre_state)
+                if saved_budget_sd is not None:
+                    from sentryfl.privacy.dp_fedavg import PRVBudget
+                    self.privacy_budget = PRVBudget.from_state_dict(saved_budget_sd)
+                for cid in clean_updates.keys():
+                    self.rejected_updates[cid] = reason or "validation_regression"
+                    self._last_round_rejected_map[cid] = reason or "validation_regression"
+                self._last_round_rejected = True
+                self._last_accepted_count = 0
+                self._last_rejection_reason = reason
+                self._last_byzantine_diag["validation_before"] = baseline
+                self._last_byzantine_diag["validation_candidate"] = candidate_metrics
+                self._last_byzantine_diag["rolled_back"] = True
+                logger.warning("Validation guard rolled back round %s: %s", round_num, reason)
+                return pre_state
+
+            # Re-calibrate optimal threshold for the accepted candidate state so next round compares cleanly
+            self.global_model.load_state_dict(candidate_state)
+            self._validation_baseline = evaluate_model_metrics(
+                self.global_model,
+                self._validation_data,
+                self._validation_labels,
+                device=self.device,
+            )
+            self.global_model.load_state_dict(pre_state)
+            self._last_byzantine_diag["validation_before"] = baseline
+            self._last_byzantine_diag["validation_after"] = self._validation_baseline
+
+        self._last_accepted_count = len(clean_updates)
+
+        round_delta: Dict[str, torch.Tensor] = {}
+        for k, v in aggregated_params.items():
+            if k in ref_params and isinstance(v, torch.Tensor) and torch.is_floating_point(v):
+                diff = v.detach().float().cpu() - ref_params[k].detach().float().cpu()
+                if float(diff.abs().max().item()) > 1e-8:
+                    round_delta[k] = diff
+        if round_delta:
+            if self._trusted_anchor_delta is None:
+                self._trusted_anchor_delta = round_delta
+            else:
+                updated_anchor = dict(self._trusted_anchor_delta)
+                for k, diff in round_delta.items():
+                    if k in updated_anchor and updated_anchor[k].shape == diff.shape:
+                        updated_anchor[k] = 0.7 * updated_anchor[k] + 0.3 * diff
+                    else:
+                        updated_anchor[k] = diff
+                self._trusted_anchor_delta = updated_anchor
+
+        # Clear cached _round_global so sequential rounds without explicit broadcast measure fresh deltas
+        self._round_global = None
+        return aggregated_params
     
     def _compute_aggregation_statistics(self) -> Dict[str, Any]:
         """
@@ -638,6 +844,12 @@ class AggregationServer:
             for client_id, update in self.pending_updates.items()
         }
         stats['avg_samples_per_client'] = total_samples / len(self.pending_updates) if self.pending_updates else 0
+        if self.use_byzantine_robust:
+            stats['accepted_updates'] = getattr(self, '_last_accepted_count', len(self.pending_updates))
+            stats['rejected_updates'] = dict(getattr(self, '_last_round_rejected_map', {}))
+            stats['byzantine_diagnostics'] = copy.deepcopy(getattr(self, '_last_byzantine_diag', {}))
+            if getattr(self, '_last_validation_metrics', None) is not None:
+                stats['validation_metrics'] = dict(self._last_validation_metrics)
         
         return stats
     

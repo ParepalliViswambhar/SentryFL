@@ -639,5 +639,191 @@ def test_integration_federated_training_round(simple_model, temp_checkpoint_dir)
     assert history[0]['round'] == 1
 
 
+class TestPoisoningProtection:
+    """Verify cohort filtering and validation rollback protect model accuracy."""
+
+    def test_cohort_quarantines_clipped_flipped_synthetic_client(self, temp_checkpoint_dir):
+        model = nn.Linear(4, 1, bias=False)
+        with torch.no_grad():
+            model.weight.fill_(1.0)
+        server = AggregationServer(
+            model=model,
+            checkpoint_dir=temp_checkpoint_dir,
+            checkpoint_frequency=10,
+            device='cpu',
+            use_byzantine_robust=True,
+        )
+        base_params = server.broadcast_global_model()
+        honest_dir = torch.tensor([[0.2, 0.2, 0.2, 0.2]])
+        # Three honest updates aligned near +honest_dir
+        for i in range(3):
+            jitter = torch.tensor([[0.01 * (i - 1), -0.005 * i, 0.005 * i, 0.0]])
+            server.collect_client_updates(
+                client_id=f'honest_{i}',
+                parameters={'weight': base_params['weight'] + honest_dir + jitter},
+                num_samples=200,
+            )
+        # One malicious norm-clipped client pointing nearly orthogonal/opposite
+        poison_dir = torch.tensor([[-0.2, -0.2, 0.05, 0.05]])
+        server.collect_client_updates(
+            client_id='wrong_synth',
+            parameters={'weight': base_params['weight'] + poison_dir},
+            num_samples=200,
+        )
+
+        stats = server.aggregate_updates(round_num=1)
+        assert stats['num_participating_clients'] == 4
+        assert stats['accepted_updates'] == 3
+        assert 'wrong_synth' in stats['rejected_updates']
+        updated_w = server.get_global_model().weight.detach().clone()
+        # Honest weights near 1.2; wrong update (-0.2) must have zero influence
+        assert float(updated_w[0, 0].item()) > 1.15
+
+    def test_validation_guard_rolls_back_sequential_poisoning(self, temp_checkpoint_dir):
+        model = nn.Linear(4, 1, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.tensor([[0.1, 0.1, -0.1, -0.1]]))
+        server = AggregationServer(
+            model=model,
+            checkpoint_dir=temp_checkpoint_dir,
+            checkpoint_frequency=1,
+            device='cpu',
+            use_byzantine_robust=True,
+        )
+        # Clean separable validation batch: positive when x[0]+x[1] > x[2]+x[3]
+        val_x = torch.tensor([
+            [2.0, 2.0, -2.0, -2.0],
+            [1.5, 1.5, -1.5, -1.5],
+            [-2.0, -2.0, 2.0, 2.0],
+            [-1.5, -1.5, 1.5, 1.5],
+            [2.0, 1.0, -1.0, -2.0],
+            [-2.0, -1.0, 1.0, 2.0],
+        ], dtype=torch.float32)
+        val_y = torch.tensor([1, 1, 0, 0, 1, 0], dtype=torch.float32)
+        server.set_validation_guard(val_x, val_y)
+
+        # Round 1: Honest update improves separation
+        server.collect_client_updates(
+            client_id='honest_seg1',
+            parameters={'weight': torch.tensor([[1.0, 1.0, -1.0, -1.0]])},
+            num_samples=100,
+        )
+        r1 = server.aggregate_updates(round_num=1)
+        assert r1.get('status') != 'rejected_byzantine'
+        assert server.current_round == 1
+        good_weights = server.get_global_model().weight.detach().clone()
+
+        # Round 2: Sequential wrong-label synthetic upload (flipped signs)
+        server.collect_client_updates(
+            client_id='wrong_synth_seq',
+            parameters={'weight': torch.tensor([[-1.0, -1.0, 1.0, 1.0]])},
+            num_samples=100,
+        )
+        r2 = server.aggregate_updates(round_num=2)
+        assert r2['status'] == 'rejected_byzantine'
+        assert r2['rolled_back'] is True
+        assert 'wrong_synth_seq' in r2['rejected_updates']
+        assert server.current_round == 1
+        assert torch.allclose(server.get_global_model().weight, good_weights)
+
+    def test_validation_guard_catches_positive_cosine_auc_drop(self, temp_checkpoint_dir):
+        model = nn.Linear(4, 1, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.tensor([[0.1, 0.1, -0.1, -0.1]]))
+        server = AggregationServer(
+            model=model,
+            checkpoint_dir=temp_checkpoint_dir,
+            checkpoint_frequency=1,
+            device='cpu',
+            use_byzantine_robust=True,
+        )
+        # Positive samples depend strongly on x[0] > 0; x[2], x[3] are irrelevant confounders
+        val_x = torch.tensor([
+            [2.0, 0.5, 4.0, 4.0],
+            [1.5, 0.4, 3.0, 3.0],
+            [-2.0, -0.5, 4.0, 4.0],
+            [-1.5, -0.4, 3.0, 3.0],
+            [1.8, 0.3, -4.0, -4.0],
+            [-1.8, -0.3, -4.0, -4.0],
+        ], dtype=torch.float32)
+        val_y = torch.tensor([1, 1, 0, 0, 1, 0], dtype=torch.float32)
+        server.set_validation_guard(val_x, val_y)
+
+        # Round 1: Strong accurate update aligned with x[0]
+        server.collect_client_updates(
+            client_id='honest_r1',
+            parameters={'weight': torch.tensor([[1.0, 0.2, 0.0, 0.0]])},
+            num_samples=100,
+        )
+        r1 = server.aggregate_updates(round_num=1)
+        assert r1.get('status') != 'rejected_byzantine'
+        good_w = server.get_global_model().weight.detach().clone()
+
+        # Round 2: Subtle attack that keeps a slightly positive cosine (+x[0]) so angle check passes,
+        # yet overwhelms confounder features [x[2], x[3]] and wrecks validation AUC/accuracy.
+        server.collect_client_updates(
+            client_id='subtle_poison',
+            parameters={'weight': torch.tensor([[1.1, 0.2, 5.0, 5.0]])},
+            num_samples=100,
+        )
+        r2 = server.aggregate_updates(round_num=2)
+        assert r2['status'] == 'rejected_byzantine'
+        assert r2['rolled_back'] is True
+        assert 'subtle_poison' in r2['rejected_updates']
+        assert server.current_round == 1
+        assert torch.allclose(server.get_global_model().weight, good_w)
+
+    def test_runner_preserves_round_on_rejected_byzantine(self, temp_checkpoint_dir):
+        from sentryfl.api.runner import ExperimentRunner
+        from sentryfl.api.schemas import ExperimentConfig
+
+        class _FakeServer:
+            def __init__(self):
+                self.current_round = 1
+                self.pending_updates = {'wrong': {'parameters': {}, 'num_samples': 10, 'metrics': {}}}
+                self.participating_clients = {'honest'}
+                self._last_round_rejected = False
+                self._validation_data = None
+                self._validation_labels = None
+
+            def collect_client_updates(self, **kwargs):
+                return True
+
+            def aggregate_updates(self, round_num, min_clients=1):
+                self._last_round_rejected = True
+                self.current_round = round_num
+                return {
+                    'status': 'rejected_byzantine',
+                    'rejected_updates': {'wrong': 'validation_auc_drop'},
+                    'byzantine_reason': 'validation_auc_drop',
+                }
+
+        class _FakeTrainer:
+            def __init__(self):
+                self.aggregation_server = _FakeServer()
+
+        cfg = ExperimentConfig(
+            dataset='SMD',
+            federation_mode='remote',
+            enable_byzantine_robust=True,
+            num_rounds=5,
+        )
+        runner = ExperimentRunner('exp-rej-test', cfg)
+        runner.trainer = _FakeTrainer()
+        runner.current_round = 1
+        runner.status = 'running'
+
+        res = runner.process_client_upload('wrong', {'w': torch.ones(2)}, 10, {'loss': 0.9}, auto_aggregate=True)
+        assert res['status'] == 'rejected_byzantine'
+        assert res['round'] == 1
+        assert runner.current_round == 1
+        assert runner.trainer.aggregation_server.current_round == 1
+
+        res_man = runner.trigger_manual_aggregation()
+        assert res_man['status'] == 'rejected_byzantine'
+        assert res_man['round'] == 1
+        assert runner.current_round == 1
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

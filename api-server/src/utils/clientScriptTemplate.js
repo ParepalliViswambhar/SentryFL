@@ -51,6 +51,7 @@ import re
 import ssl
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -205,90 +206,163 @@ def load_global_model(model_path):
     return model, input_dim, ckpt.get("round", 0)
 
 
-def load_local_dataset(data_path, target_dim, window_size=100, stride=1):
+def _is_float(text):
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _label_to_binary(text):
+    s = str(text or "").strip().lower()
+    if s in ("normal", "0", "0.0", "false", "benign", "negative", "no"):
+        return 0.0
+    return 1.0
+
+
+def load_local_dataset_with_meta(data_path, target_dim, window_size=100, stride=1, scaler=None):
     path = Path(data_path)
     if not path.exists():
         raise FileNotFoundError(f"Dataset file not found: {path}")
+
+    labels = None
+    label_names = None
     if path.suffix in (".npy", ".npz"):
         raw = np.load(path)
         if isinstance(raw, np.lib.npyio.NpzFile):
             raw = raw[raw.files[0]]
+        if raw.ndim == 1:
+            raw = raw.reshape(-1, 1)
+        raw = raw.astype(np.float32)
     else:
-        import csv
-        raw = None
-        try:
-            rows = []
-            with path.open("r", encoding="utf-8-sig", errors="replace") as f:
-                sample = f.read(4096)
-                f.seek(0)
-                try:
-                    delim = csv.Sniffer().sniff(sample, delimiters=",;\\t| ").delimiter
-                except Exception:
-                    delim = ","
-                for row in csv.reader(f, delimiter=delim):
-                    if not row or (len(row) == 1 and not row[0].strip()) or row[0].lstrip().startswith("#"):
-                        continue
-                    parsed = []
-                    for cell in row:
-                        text = cell.strip()
-                        try:
-                            parsed.append(float(text) if text != "" else float("nan"))
-                        except ValueError:
-                            parsed.append(float("nan"))
-                    rows.append(parsed)
-            if rows and len({len(r) for r in rows}) == 1:
-                raw = np.asarray(rows, dtype=np.float32)
-                if raw.ndim == 2 and len(raw) > 1 and np.all(np.isnan(raw[0])):
-                    raw = raw[1:]
-                if raw.ndim == 2 and raw.size > 0:
-                    valid_cols = ~np.all(np.isnan(raw), axis=0)
-                    if np.any(valid_cols):
-                        raw = raw[:, valid_cols]
-        except Exception:
-            raw = None
-        if raw is None or raw.size == 0 or np.all(np.isnan(raw)):
+        rows = []
+        with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+            sample = f.read(4096)
+            f.seek(0)
             try:
-                import pandas as pd
-                df = pd.read_csv(path, sep=None, engine="python")
-                num_cols = df.select_dtypes(include=[np.number]).columns
-                if len(num_cols) == 0:
-                    raise ValueError(f"No numeric telemetry columns found in {path}")
-                raw = df[num_cols].values
-            except ImportError:
-                raw = np.genfromtxt(path, delimiter=",", skip_header=1)
-                if raw.ndim == 2:
-                    valid_cols = ~np.all(np.isnan(raw), axis=0)
-                    raw = raw[:, valid_cols]
-                if raw.size == 0 or np.all(np.isnan(raw)):
-                    raise ValueError(f"No numeric telemetry columns found in {path}")
+                delim = csv.Sniffer().sniff(sample, delimiters=",;\\t| ").delimiter
+            except Exception:
+                delim = ","
+            for row in csv.reader(f, delimiter=delim):
+                if not row or (len(row) == 1 and not row[0].strip()) or row[0].lstrip().startswith("#"):
+                    continue
+                rows.append([cell.strip() for cell in row])
+
+        if not rows:
+            raise ValueError(f"Dataset file is empty: {path}")
+
+        col_count = len(rows[0])
+        header = None
+        if len(rows) > 1:
+            first_non_num = sum(1 for c in rows[0] if c != "" and not _is_float(c))
+            second_non_num = sum(1 for c in rows[1] if c != "" and not _is_float(c))
+            if first_non_num > second_non_num and first_non_num >= max(1, col_count // 2):
+                header = rows[0]
+                rows = rows[1:]
+
+        label_col = None
+        drop_cols = set()
+        if header is not None:
+            for idx, col_name in enumerate(header):
+                cname = col_name.strip().lower()
+                if cname in ("label", "labels", "attack", "target", "class", "anomaly", "is_anomaly", "y"):
+                    label_col = idx
+                    drop_cols.add(idx)
+                elif cname in ("timestamp", "time", "date", "datetime", "difficulty", "difficulty_level"):
+                    drop_cols.add(idx)
+        elif col_count in (42, 43):
+            col41_vals = [r[41].lower() for r in rows if len(r) > 41]
+            if col41_vals and any((not _is_float(v)) or v == "normal" for v in col41_vals[:20]):
+                label_col = 41
+                drop_cols.add(41)
+                if col_count == 43:
+                    drop_cols.add(42)
+
+        if label_col is not None:
+            label_names = [r[label_col] if label_col < len(r) else "normal" for r in rows]
+            labels = np.asarray([_label_to_binary(v) for v in label_names], dtype=np.float32)
+
+        feat_indices = [idx for idx in range(col_count) if idx not in drop_cols]
+        parsed_rows = []
+        for r in rows:
+            vec = []
+            for idx in feat_indices:
+                cell = r[idx] if idx < len(r) else ""
+                if cell == "":
+                    vec.append(float("nan"))
+                elif _is_float(cell):
+                    vec.append(float(cell))
+                else:
+                    vec.append((zlib.crc32(cell.encode("utf-8")) % 1000) / 500.0 - 1.0)
+            parsed_rows.append(vec)
+        raw = np.asarray(parsed_rows, dtype=np.float32)
 
     if raw.ndim == 1:
         raw = raw.reshape(-1, 1)
-    raw = raw.astype(np.float32)
     if np.isnan(raw).any():
         col_means = np.nanmean(raw, axis=0)
         col_means = np.where(np.isnan(col_means), 0.0, col_means)
         inds = np.where(np.isnan(raw))
         raw[inds] = np.take(col_means, inds[1])
 
-    mean = np.mean(raw, axis=0)
-    std = np.std(raw, axis=0)
-    std[std == 0] = 1.0
-    norm = (raw - mean) / std
+    if raw.shape[1] < target_dim:
+        raw = np.hstack([raw, np.zeros((raw.shape[0], target_dim - raw.shape[1]), dtype=np.float32)])
+    elif raw.shape[1] > target_dim:
+        raw = raw[:, :target_dim]
 
-    if norm.shape[1] < target_dim:
-        norm = np.hstack([norm, np.zeros((norm.shape[0], target_dim - norm.shape[1]), dtype=np.float32)])
-    elif norm.shape[1] > target_dim:
-        norm = norm[:, :target_dim]
+    if isinstance(scaler, dict) and len(scaler.get("mean", [])) == target_dim:
+        log_mask = np.asarray(scaler.get("log_mask", [False] * target_dim), dtype=bool)
+        mean = np.asarray(scaler["mean"], dtype=np.float32)
+        std = np.asarray(scaler["std"], dtype=np.float32)
+    else:
+        log_mask = (raw.min(axis=0) >= 0) & (raw.max(axis=0) > 20)
+        scaled_raw = raw.copy()
+        if np.any(log_mask):
+            scaled_raw[:, log_mask] = np.log1p(np.maximum(0.0, scaled_raw[:, log_mask]))
+        mean = np.mean(scaled_raw, axis=0)
+        std = np.std(scaled_raw, axis=0)
+    std = np.where(std < 1e-6, 1.0, std)
 
-    if len(norm) < window_size:
-        norm = np.vstack([norm, np.zeros((window_size - len(norm), target_dim), dtype=np.float32)])
+    proc = raw.copy()
+    if np.any(log_mask):
+        proc[:, log_mask] = np.log1p(np.maximum(0.0, proc[:, log_mask]))
+    norm = ((proc - mean) / std).astype(np.float32)
 
-    n_windows = max(1, (len(norm) - window_size) // stride + 1)
+    fitted_scaler = {
+        "mean": mean.tolist(),
+        "std": std.tolist(),
+        "log_mask": log_mask.tolist(),
+        "window_size": int(window_size),
+        "threshold": float(scaler.get("threshold", 0.5)) if isinstance(scaler, dict) else 0.5,
+    }
+
+    n_rows = len(norm)
+    if n_rows < window_size:
+        norm = np.vstack([norm, np.zeros((window_size - n_rows, target_dim), dtype=np.float32)])
+        n_rows = window_size
+
+    n_windows = max(1, (n_rows - window_size) // stride + 1)
     windows = np.empty((n_windows, window_size, target_dim), dtype=np.float32)
+    win_labels = np.empty((n_windows,), dtype=np.float32) if labels is not None else None
+    win_label_names = [] if label_names is not None else None
     for i in range(n_windows):
-        windows[i] = norm[i * stride : i * stride + window_size]
-    return torch.from_numpy(windows), raw.shape
+        start = i * stride
+        windows[i] = norm[start : start + window_size]
+        if labels is not None:
+            end_idx = min(len(labels) - 1, start + window_size - 1)
+            win_labels[i] = labels[end_idx]
+            if label_names is not None:
+                win_label_names.append(label_names[end_idx])
+
+    return torch.from_numpy(windows), raw.shape, win_labels, win_label_names, fitted_scaler
+
+
+def load_local_dataset(data_path, target_dim, window_size=100, stride=1):
+    windows, raw_shape, _, _, _ = load_local_dataset_with_meta(
+        data_path, target_dim=target_dim, window_size=window_size, stride=stride
+    )
+    return windows, raw_shape
 
 
 def generate_demo_telemetry(out_path="sample_client_telemetry.csv", rows=150):
@@ -309,7 +383,39 @@ def generate_demo_telemetry(out_path="sample_client_telemetry.csv", rows=150):
     return str(path)
 
 
-def run_local_inference(model, windows, raw_rows, window_size=100, batch_size=32, threshold=0.5, output_path=None, output_csv_path=None):
+def _compute_binary_validation(y_true, scores, threshold):
+    yt = np.asarray(y_true, dtype=int).reshape(-1)
+    yp = (np.asarray(scores, dtype=float).reshape(-1) > threshold).astype(int)
+    tp = int(np.sum((yt == 1) & (yp == 1)))
+    fp = int(np.sum((yt == 0) & (yp == 1)))
+    tn = int(np.sum((yt == 0) & (yp == 0)))
+    fn = int(np.sum((yt == 1) & (yp == 0)))
+    acc = float((tp + tn) / max(1, len(yt)))
+    prec = float(tp / max(1, tp + fp))
+    rec = float(tp / max(1, tp + fn))
+    f1 = float((2 * prec * rec) / (prec + rec)) if (prec + rec) > 0 else 0.0
+    auc = None
+    if len(np.unique(yt)) == 2:
+        pos_s = scores[yt == 1]
+        neg_s = scores[yt == 0]
+        auc = float(np.mean((pos_s[:, None] > neg_s[None, :]).astype(float) + 0.5 * (pos_s[:, None] == neg_s[None, :]).astype(float)))
+    status = "GOOD (>=80%)" if acc >= 0.80 else ("FAIR (>=70%)" if acc >= 0.70 else "NEEDS IMPROVEMENT (<70%)")
+    return {
+        "samples": int(len(yt)),
+        "accuracy": acc,
+        "precision": prec,
+        "recall": rec,
+        "f1_score": f1,
+        "auc_roc": auc,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "status": status,
+    }
+
+
+def run_local_inference(model, windows, raw_rows, window_size=100, batch_size=32, threshold=0.5, output_path=None, output_csv_path=None, true_labels=None, true_label_names=None):
     model.eval()
     scores = []
     with torch.no_grad():
@@ -319,8 +425,10 @@ def run_local_inference(model, windows, raw_rows, window_size=100, batch_size=32
     arr = np.asarray(scores, dtype=np.float32)
     anomalies_arr = (arr > threshold).astype(int)
     anomalies = int(np.sum(anomalies_arr))
-    predictions = [
-        {
+    has_truth = true_labels is not None and len(true_labels) == len(arr)
+    predictions = []
+    for idx in range(len(arr)):
+        row = {
             "index": idx,
             "start_row": idx,
             "end_row": min(max(0, raw_rows - 1), idx + window_size - 1),
@@ -328,44 +436,85 @@ def run_local_inference(model, windows, raw_rows, window_size=100, batch_size=32
             "is_anomaly": int(anomalies_arr[idx]),
             "label": "Anomaly" if int(anomalies_arr[idx]) == 1 else "Normal",
         }
-        for idx in range(len(arr))
-    ]
+        if has_truth:
+            t_bin = int(true_labels[idx])
+            row["true_is_anomaly"] = t_bin
+            row["true_label"] = true_label_names[idx] if (true_label_names and idx < len(true_label_names)) else ("Anomaly" if t_bin == 1 else "Normal")
+            row["correct"] = int(int(anomalies_arr[idx]) == t_bin)
+        predictions.append(row)
+
+    validation = _compute_binary_validation(true_labels, arr, threshold) if has_truth else None
     summary = {
         "total_windows": len(arr),
         "window_size": int(window_size),
         "input_rows": int(raw_rows),
         "anomalies_detected": anomalies,
         "anomaly_rate": float(anomalies / max(1, len(arr))),
-        "threshold": threshold,
+        "threshold": float(threshold),
         "mean_score": float(np.mean(arr)),
         "max_score": float(np.max(arr)),
+        "validation": validation,
         "predictions": predictions[:100],
     }
     if output_path:
         Path(output_path).write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if output_csv_path:
+        fieldnames = ["index", "start_row", "end_row", "anomaly_score", "is_anomaly", "label"]
+        if has_truth:
+            fieldnames.extend(["true_is_anomaly", "true_label", "correct"])
         with Path(output_csv_path).open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=["index", "start_row", "end_row", "anomaly_score", "is_anomaly", "label"],
-            )
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(predictions)
     return summary, predictions
 
 
-def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.001, out_path=None, dp_sigma=0.005, dp_clip_norm=0.1):
+def run_local_finetune(model, windows, client_id, epochs=15, batch_size=64, lr=0.02, out_path=None, dp_sigma=0.005, dp_clip_norm=1.0, labels=None, train_scope="head", scaler=None, scaler_path=None):
+    if train_scope == "head":
+        head_params = [n for n, _ in model.named_parameters() if n.startswith("head.")]
+        if head_params:
+            for n, p in model.named_parameters():
+                p.requires_grad = n.startswith("head.")
+
     initial_trainable = {
         n: p.detach().clone().cpu()
         for n, p in model.named_parameters()
         if p.requires_grad
     }
+    if labels is not None and len(labels) == len(windows):
+        y_np = np.asarray(labels, dtype=np.float32).reshape(-1)
+        supervised = True
+    else:
+        max_z = windows.abs().amax(dim=(1, 2)).cpu().numpy()
+        pseudo = (max_z > 2.8).astype(np.float32)
+        y_np = pseudo if np.any(pseudo == 1) and np.any(pseudo == 0) else np.zeros(len(windows), dtype=np.float32)
+        supervised = False
+
+    n_total = len(windows)
+    rng = np.random.default_rng(42)
+    perm = rng.permutation(n_total)
+    if n_total >= 20:
+        val_n = max(4, int(0.2 * n_total))
+        val_idx = perm[:val_n]
+        tr_idx = perm[val_n:]
+    else:
+        val_idx = perm
+        tr_idx = perm
+
+    x_tr = windows[tr_idx]
+    y_tr = torch.from_numpy(y_np[tr_idx]).unsqueeze(1).float()
+    x_val = windows[val_idx]
+    y_val = y_np[val_idx]
+
+    n_pos = float((y_tr == 1).sum().item())
+    n_neg = float((y_tr == 0).sum().item())
+    pos_weight = torch.tensor([n_neg / max(1.0, n_pos)], dtype=torch.float32) if (n_pos > 0 and n_neg > 0) else None
+    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
     model.train()
-    labels = torch.zeros(len(windows), 1, dtype=torch.float32)
-    loader = DataLoader(TensorDataset(windows, labels), batch_size=batch_size, shuffle=True)
+    loader = DataLoader(TensorDataset(x_tr, y_tr), batch_size=min(batch_size, len(x_tr)), shuffle=True)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.Adam(trainable, lr=lr)
-    criterion = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.05)
 
     total_loss = 0.0
     batches = 0
@@ -380,7 +529,8 @@ def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.
             ep_loss += loss.item()
             batches += 1
         total_loss += ep_loss
-        print(f"  Epoch {epoch}/{epochs} complete - Loss: {ep_loss / max(1, len(loader)):.4f}")
+        if epoch in (1, max(1, epochs // 2), epochs) or epochs <= 5:
+            print(f"  Epoch {epoch}/{epochs} complete - Loss: {ep_loss / max(1, len(loader)):.4f}")
 
     final_loss = float(total_loss / max(1, batches))
 
@@ -395,9 +545,41 @@ def run_local_finetune(model, windows, client_id, epochs=2, batch_size=16, lr=0.
             clipped = clipped + torch.normal(mean=0.0, std=float(dp_sigma), size=clipped.shape)
         update_state[n] = initial_trainable[n] + clipped
 
+    # Validate the post-DP fine-tuned weights locally on held-out client validation split
+    model.eval()
+    with torch.no_grad():
+        sd_eval = model.state_dict()
+        for n, w in update_state.items():
+            sd_eval[n] = w
+        model.load_state_dict(sd_eval)
+        val_probs = torch.sigmoid(model(x_val)).cpu().flatten().numpy()
+
+    cal_threshold = 0.5
+    best_val_acc = 0.0
+    best_val = None
+    if len(np.unique(y_val)) == 2:
+        for th in np.linspace(0.30, 0.70, 9):
+            v_rep = _compute_binary_validation(y_val, val_probs, float(th))
+            if v_rep["accuracy"] > best_val_acc:
+                best_val_acc = v_rep["accuracy"]
+                cal_threshold = float(th)
+                best_val = v_rep
+    if best_val is None:
+        best_val = _compute_binary_validation(y_val, val_probs, cal_threshold)
+
+    if isinstance(scaler, dict) and scaler_path:
+        scaler["threshold"] = float(cal_threshold)
+        Path(scaler_path).write_text(json.dumps(scaler, indent=2), encoding="utf-8")
+
     metrics = {
         "loss": final_loss,
         "final_loss": final_loss,
+        "local_accuracy": float(best_val["accuracy"]),
+        "val_f1": float(best_val["f1_score"]),
+        "val_auc": best_val["auc_roc"],
+        "calibrated_threshold": float(cal_threshold),
+        "supervised_labels": bool(supervised),
+        "train_scope": str(train_scope),
         "epochs": epochs,
         "num_samples": len(windows),
         "client_id": client_id,
@@ -422,14 +604,16 @@ def main():
     parser.add_argument("--data", default=None)
     parser.add_argument("--demo-data", action="store_true", help="Generate sample_client_telemetry.csv locally and use it")
     parser.add_argument("--model", default=None, help="Optional path to an already-downloaded global-model.pt")
+    parser.add_argument("--scaler", default=None, help="Optional path to saved local scaler JSON")
     parser.add_argument("--mode", choices=["predict", "finetune", "auto", "mia"], default=None)
-    parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (auto uses 1 for short <=32-row prediction files)")
-    parser.add_argument("--threshold", type=float, default=0.5, help="Anomaly probability threshold (default 0.5)")
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=0.02)
+    parser.add_argument("--train-scope", choices=["head", "all"], default="head", help="Train compact anomaly head (best DP robustness) or projection+head")
+    parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (auto uses 1 for labeled rows or short <=32-row prediction files)")
+    parser.add_argument("--threshold", type=float, default=None, help="Anomaly probability threshold (uses calibrated scaler threshold if saved, else 0.5)")
     parser.add_argument("--dp-sigma", type=float, default=0.005, help="Client-side Gaussian DP noise std added to clipped deltas before upload")
-    parser.add_argument("--dp-clip", type=float, default=0.1, help="L2 clip norm for client weight update deltas")
+    parser.add_argument("--dp-clip", type=float, default=1.0, help="L2 clip norm for client weight update deltas")
     parser.add_argument("--no-dp-noise", action="store_true", help="Disable client-side Gaussian noise before upload")
     parser.add_argument("--no-upload", action="store_true", help="Save local update .pt without uploading yet")
     parser.add_argument("--out", default=None, help="Optional output path for update .pt (or predictions .json in predict mode)")
@@ -508,15 +692,29 @@ def main():
     model, input_dim, current_round = load_global_model(model_file)
     print(f"Loaded global model Round {current_round} ({len(model_bytes):,} bytes, input_dim={input_dim}).")
 
+    default_scaler_path = Path(args.scaler) if args.scaler else Path(f".sentryfl_scaler_{exp_id[:8]}.json")
+    loaded_scaler = None
+    if mode == "predict":
+        for cand in (default_scaler_path, Path(str(model_file) + ".scaler.json")):
+            if cand.exists():
+                loaded_scaler = json.loads(cand.read_text(encoding="utf-8"))
+                break
+
     probe_ws = args.window_size
     if probe_ws is None:
-        _, probe_shape = load_local_dataset(data_path, target_dim=input_dim, window_size=1)
-        probe_ws = 1 if (mode == "predict" and probe_shape[0] <= 32) else 100
+        if loaded_scaler and loaded_scaler.get("window_size"):
+            probe_ws = int(loaded_scaler["window_size"])
+        else:
+            _, probe_shape, probe_labels, _, _ = load_local_dataset_with_meta(data_path, target_dim=input_dim, window_size=1)
+            probe_ws = 1 if (probe_labels is not None or (mode == "predict" and probe_shape[0] <= 32)) else 100
 
-    windows, raw_shape = load_local_dataset(data_path, target_dim=input_dim, window_size=probe_ws)
-    print(f"Loaded local dataset {raw_shape[0]} rows x {raw_shape[1]} features -> {len(windows)} local windows (window_size={probe_ws}).")
+    windows, raw_shape, row_labels, row_label_names, active_scaler = load_local_dataset_with_meta(
+        data_path, target_dim=input_dim, window_size=probe_ws, scaler=loaded_scaler
+    )
+    print(f"Loaded local dataset {raw_shape[0]} rows x {raw_shape[1]} features -> {len(windows)} local windows (window_size={probe_ws}, labels={'yes' if row_labels is not None else 'no'}).")
 
     if mode in ("predict", "auto"):
+        eff_thresh = float(args.threshold) if args.threshold is not None else float((loaded_scaler or {}).get("threshold", 0.5))
         pred_json = args.out if (mode == "predict" and args.out) else f"{username}-{exp_id[:8]}-predictions.json"
         pred_csv = args.out_csv or f"{username}-{exp_id[:8]}-predictions.csv"
         pred, pred_rows = run_local_inference(
@@ -525,18 +723,25 @@ def main():
             raw_rows=raw_shape[0],
             window_size=probe_ws,
             batch_size=args.batch_size,
-            threshold=args.threshold,
+            threshold=eff_thresh,
             output_path=pred_json,
             output_csv_path=pred_csv,
+            true_labels=row_labels,
+            true_label_names=row_label_names,
         )
-        print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}) -> {pred_csv}, {pred_json}")
+        print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}, threshold={eff_thresh:.2f}) -> {pred_csv}, {pred_json}")
+        if pred.get("validation"):
+            v = pred["validation"]
+            auc_str = f"{v['auc_roc']:.4f}" if v["auc_roc"] is not None else "n/a"
+            print(f"[Validate] Accuracy={v['accuracy']:.2%} | F1={v['f1_score']:.3f} | Precision={v['precision']:.3f} | Recall={v['recall']:.3f} | AUC={auc_str} -> Status: {v['status']}")
         if len(pred_rows) <= 25:
             for pr in pred_rows:
-                print(f"  Row {pr['index'] + 1}: score={pr['anomaly_score']:.4f} -> {pr['label']}")
+                truth_tag = f" [true={pr['true_label']} | {'OK' if pr.get('correct') else 'MISS'}]" if "true_label" in pr else ""
+                print(f"  Row {pr['index'] + 1}: score={pr['anomaly_score']:.4f} -> {pr['label']}{truth_tag}")
 
     if mode in ("finetune", "auto"):
         effective_sigma = 0.0 if args.no_dp_noise else float(args.dp_sigma)
-        print(f"[Finetune] Training locally on private data for {args.epochs} epochs (DP sigma={effective_sigma}, clip={args.dp_clip}; admin cannot monitor)...")
+        print(f"[Finetune] Training locally (scope={args.train_scope}, epochs={args.epochs}, DP sigma={effective_sigma}, clip={args.dp_clip}; admin cannot monitor)...")
         upd_file, metrics = run_local_finetune(
             model,
             windows,
@@ -547,8 +752,13 @@ def main():
             out_path=(None if mode == "predict" else args.out),
             dp_sigma=effective_sigma,
             dp_clip_norm=float(args.dp_clip),
+            labels=row_labels,
+            train_scope=args.train_scope,
+            scaler=active_scaler,
+            scaler_path=str(default_scaler_path),
         )
-        print(f"[Finetune] Saved Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, dp_sigma={effective_sigma})")
+        val_auc_s = f"{metrics['val_auc']:.3f}" if metrics.get("val_auc") is not None else "n/a"
+        print(f"[Finetune] Saved Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, local_acc={metrics['local_accuracy']:.2%}, val_auc={val_auc_s}, dp_sigma={effective_sigma})")
         if args.no_upload or not token:
             print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in the Client Workspace UI or rerun without --no-upload.")
             return

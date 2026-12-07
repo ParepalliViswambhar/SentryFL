@@ -1635,7 +1635,7 @@ router.post(
         });
       }
 
-      if (response.data?.round != null) {
+      if (response.data?.status === 'aggregated' && response.data?.round != null) {
         await syncAggregatedRoundCacheAndDb({
           id,
           round: response.data.round,

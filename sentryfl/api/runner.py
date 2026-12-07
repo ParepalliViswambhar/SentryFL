@@ -638,6 +638,14 @@ class ExperimentRunner:
             elif getattr(self.trainer, "aggregation_server", None) is None and hasattr(self.trainer, "_initialize_server"):
                 self.trainer._initialize_server()
 
+            server = getattr(self.trainer, "aggregation_server", None)
+            if (
+                server is not None
+                and getattr(self.config, "enable_byzantine_robust", False)
+                and getattr(server, "_validation_data", None) is None
+            ):
+                self._attach_validation_guard(server)
+
             if (
                 not self._restored_weights_loaded
                 and self._restored_weights_path
@@ -664,6 +672,32 @@ class ExperimentRunner:
                     self._restored_weights_loaded = True
 
             return self.trainer
+
+    def _attach_validation_guard(self, server: Any) -> None:
+        """Wire a clean validation split into the aggregation server when available."""
+        try:
+            val_path = getattr(self.config, "validation_data_path", None)
+            if val_path and Path(val_path).exists():
+                from sentryfl.client import SentryFLClient
+
+                dataset = getattr(self.config, "dataset", "SMD")
+                target_dim = 38 if dataset == "SMD" else 41
+                ws = getattr(self.config, "validation_window_size", None)
+                if ws is None:
+                    ws = 1 if dataset == "NSL-KDD" else int(getattr(self.config, "window_size", 10) or 10)
+                windows, _, labels, _, _ = SentryFLClient.load_timeseries_data_with_meta(
+                    val_path, window_size=int(ws), target_dim=target_dim
+                )
+                if labels is not None and len(labels) == len(windows):
+                    server.set_validation_guard(windows[:512], labels[:512])
+                    logger.info("Attached validation guard from %s (%d windows, ws=%d)", val_path, min(len(windows), 512), ws)
+                    return
+            val_data = getattr(self.trainer, "validation_data", None)
+            val_labels = getattr(self.trainer, "validation_labels", None)
+            if val_data is not None and val_labels is not None:
+                server.set_validation_guard(val_data[:512], val_labels[:512])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not attach validation guard for %s: %s", self.experiment_id, exc)
 
     def get_model_artifact(self) -> bytes:
         """Serialize the latest global model for a client download."""
@@ -943,6 +977,15 @@ class ExperimentRunner:
         if auto_aggregate and hasattr(server, "aggregate_updates"):
             next_round = self.current_round + 1
             agg_stats = server.aggregate_updates(round_num=next_round, min_clients=1)
+            if agg_stats.get("status") == "rejected_byzantine" or getattr(server, "_last_round_rejected", False):
+                server.current_round = self.current_round
+                result["status"] = "rejected_byzantine"
+                result["round"] = self.current_round
+                result["experiment_status"] = self.status
+                result["aggregation_stats"] = agg_stats
+                result["rejected_updates"] = agg_stats.get("rejected_updates", {})
+                result["byzantine_reason"] = agg_stats.get("byzantine_reason")
+                return result
             loss_val = float(metrics.get("loss", metrics.get("final_loss", 0.0))) if metrics else 0.0
             acc_val = metrics.get("local_accuracy", metrics.get("accuracy")) if metrics else None
             acc_float = float(acc_val) if isinstance(acc_val, (int, float)) else None
@@ -983,15 +1026,29 @@ class ExperimentRunner:
         pending_snapshot = list(server.pending_updates.items())
         next_round = self.current_round + 1
         agg_stats = server.aggregate_updates(round_num=next_round, min_clients=1)
+        if agg_stats.get("status") == "rejected_byzantine" or getattr(server, "_last_round_rejected", False):
+            server.current_round = self.current_round
+            return {
+                "experiment_id": self.experiment_id,
+                "status": "rejected_byzantine",
+                "round": self.current_round,
+                "experiment_status": self.status,
+                "stats": agg_stats,
+                "rejected_updates": agg_stats.get("rejected_updates", {}),
+                "byzantine_reason": agg_stats.get("byzantine_reason"),
+            }
+        rejected_map = agg_stats.get("rejected_updates", {}) or {}
         client_metrics_list = []
         losses = []
         for cid, entry in pending_snapshot:
             m = entry.get("metrics", {})
             c_loss = float(m.get("loss", m.get("final_loss", 0.0)))
-            losses.append(c_loss)
+            is_rej = cid in rejected_map
+            if not is_rej:
+                losses.append(c_loss)
             client_metrics_list.append({
                 "client_id": cid,
-                "status": "accepted",
+                "status": "rejected" if is_rej else "accepted",
                 "num_samples": entry.get("num_samples", 0),
                 "loss": c_loss,
                 "upload_bytes": int(m.get("upload_bytes", 0)),

@@ -146,6 +146,8 @@ const experimentConfigSchema = Joi.object({
   }),
   enable_quantization: Joi.boolean().default(false),
   enable_byzantine_robust: Joi.boolean().default(false),
+  validation_data_path: Joi.string().max(500).optional().allow(null, ''),
+  validation_window_size: Joi.number().integer().min(1).max(512).optional().allow(null),
   partition_strategy: Joi.string().valid('iid', 'non_iid').default('iid').messages({
     'any.only': 'Partition strategy must be either "iid" or "non_iid"',
   }),

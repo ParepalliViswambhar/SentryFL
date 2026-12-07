@@ -55,5 +55,8 @@ describe('GET /api/experiments/:id/client-script', () => {
     expect(res.headers['content-disposition']).toContain('sentryfl_predict_123e4567.py');
     expect(res.text).toContain('DEFAULT_MODE = "predict"');
     expect(res.text).toContain('--out-csv');
+    expect(res.text).toContain('--train-scope');
+    expect(res.text).toContain('--scaler');
+    expect(res.text).toContain('load_local_dataset_with_meta');
   });
 });
