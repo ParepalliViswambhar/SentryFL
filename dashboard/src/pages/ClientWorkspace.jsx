@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
+import { useSearchParams } from 'react-router-dom';
 import {
   Alert,
   Box,
@@ -7,8 +8,10 @@ import {
   Chip,
   CircularProgress,
   Divider,
+  FormControlLabel,
   MenuItem,
   Stack,
+  Switch,
   TextField,
   Typography,
 } from '@mui/material';
@@ -33,11 +36,18 @@ const severityColor = (severity) => {
 
 const ClientWorkspace = () => {
   const dispatch = useDispatch();
+  const [searchParams] = useSearchParams();
   const currentUser = useSelector(selectCurrentUser);
   const experiments = useSelector(selectFederatedExperiments);
-  const [selectedExpId, setSelectedExpId] = useState('');
+  const [selectedExpId, setSelectedExpId] = useState(searchParams.get('experiment') || '');
 
-  // Active experiment
+  useEffect(() => {
+    const queryExp = searchParams.get('experiment');
+    if (queryExp) {
+      setSelectedExpId(queryExp);
+    }
+  }, [searchParams]);
+
   const activeExperiment = experiments.find((exp) => exp.id === selectedExpId) || experiments[0];
   const expId = activeExperiment?.id;
 
@@ -47,6 +57,7 @@ const ClientWorkspace = () => {
   const [selectedFile, setSelectedFile] = useState(null);
   const [clientId, setClientId] = useState(currentUser?.username || 'client_remote_1');
   const [numSamples, setNumSamples] = useState(250);
+  const [shareStats, setShareStats] = useState(false);
   const [uploadStatus, setUploadStatus] = useState({ state: 'idle', message: '', details: null });
 
   // Download state
@@ -71,7 +82,7 @@ const ClientWorkspace = () => {
         const { data } = await apiClient.get(`/experiments/${expId}/federated-status`, { skipErrorToast: true });
         setFederatedStatus(data);
       } catch {
-        // Non-fatal if Python runner is not initialized yet
+        // Non-fatal if Python runner is initializing
       }
     }
     try {
@@ -98,11 +109,8 @@ const ClientWorkspace = () => {
     );
   });
 
-  const commEntries = federatedStatus?.communication || [];
-  const latestComm = commEntries.length ? commEntries[commEntries.length - 1] : null;
-  const latestCommRecord = latestComm?.data?.[0] || latestComm || {};
-
   const currentRound = federatedStatus?.current_round ?? activeExperiment?.currentRound ?? 0;
+  const totalRounds = federatedStatus?.total_rounds ?? activeExperiment?.totalRounds ?? 3;
 
   const handleDownload = async () => {
     if (!expId) return;
@@ -130,29 +138,24 @@ const ClientWorkspace = () => {
     }
   };
 
-  const handleDownloadClientScript = async (mode = '') => {
+  const handleDownloadClientScript = async () => {
     if (!expId) return;
     setScriptStatus({ state: 'loading', message: '' });
     try {
-      const query = mode === 'predict' ? '?mode=predict' : '';
-      const response = await apiClient.get(`/experiments/${expId}/client-script${query}`, {
+      const response = await apiClient.get(`/experiments/${expId}/client-script`, {
         responseType: 'blob',
         timeout: 30000,
       });
       const url = URL.createObjectURL(response.data);
       const link = document.createElement('a');
       link.href = url;
-      const prefix = mode === 'predict' ? 'sentryfl_predict' : 'sentryfl_client';
-      const filename = `${prefix}_${String(expId).slice(0, 8)}.py`;
+      const filename = `sentryfl_client_${String(expId).slice(0, 8)}.py`;
       link.download = filename;
       link.click();
       URL.revokeObjectURL(url);
       setScriptStatus({
         state: 'success',
-        message:
-          mode === 'predict'
-            ? `Downloaded prediction script (${filename}). Run it on your local dataset to export predictions (.csv and .json) without exposing raw records.`
-            : 'Downloaded standalone interactive Python client script. Run it locally with your own CSV or pass --demo-data for a quick sample telemetry dataset.',
+        message: `Downloaded ${filename}. Run 4-5 DP-SGD epochs per round across ${totalRounds || 3} rounds in your terminal.`,
       });
     } catch (err) {
       setScriptStatus({
@@ -160,33 +163,6 @@ const ClientWorkspace = () => {
         message: err.response?.data?.message || 'Unable to download client script.',
       });
     }
-  };
-
-  const handleDownloadSampleTelemetry = () => {
-    const header = 'timestamp,cpu_usage,memory_usage,network_in,network_out,temperature';
-    const lines = [header];
-    const startMs = Date.UTC(2026, 10, 25, 0, 0, 0);
-    for (let i = 0; i < 150; i += 1) {
-      const ts = new Date(startMs + i * 60000).toISOString().replace('T', ' ').slice(0, 19);
-      const spike = i === 30 || i === 75 || i === 120;
-      const cpu = spike ? 98.4 : Number((44 + Math.sin(i / 5) * 8 + (i % 7)).toFixed(2));
-      const mem = Number((58 + Math.cos(i / 6) * 6 + (i % 5)).toFixed(2));
-      const netIn = spike ? 94.2 : Number((14 + (i % 11) * 1.4).toFixed(2));
-      const netOut = Number((18 + (i % 9) * 1.6).toFixed(2));
-      const temp = spike ? 83.5 : Number((53 + Math.sin(i / 8) * 3.5).toFixed(2));
-      lines.push(`${ts},${cpu},${mem},${netIn},${netOut},${temp}`);
-    }
-    const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'sample_client_telemetry.csv';
-    link.click();
-    URL.revokeObjectURL(url);
-    setScriptStatus({
-      state: 'success',
-      message: 'Downloaded 150-row sample_client_telemetry.csv for local client prediction/finetuning.',
-    });
   };
 
   const handleFileChange = (e) => {
@@ -201,46 +177,57 @@ const ClientWorkspace = () => {
   const handleUpload = async () => {
     if (!expId || !selectedFile) return;
 
-    setUploadStatus({ state: 'loading', message: 'Reading and uploading model update...', details: null });
+    if (selectedFile.size > 80 * 1024 * 1024) {
+      setUploadStatus({
+        state: 'error',
+        message: `Selected file (${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB) is too large. Select your small local update file (e.g. client1-update.pt), not the 500 MB global-model.pt.`,
+        details: null,
+      });
+      return;
+    }
 
-    const reader = new FileReader();
-    reader.onerror = () => {
-      setUploadStatus({ state: 'error', message: 'Failed to read the local model file.', details: null });
-    };
+    setUploadStatus({ state: 'loading', message: 'Uploading DP-SGD weight update & aggregating on server...', details: null });
 
-    reader.onload = async () => {
-      try {
-        const base64Data = reader.result.split(',')[1];
-        const effectiveClientId = clientId.trim() || currentUser?.username || 'client_remote';
-        const payload = {
+    try {
+      const effectiveClientId = clientId.trim() || currentUser?.username || 'client_remote';
+      const formData = new FormData();
+      formData.append('client_id', effectiveClientId);
+      formData.append('num_samples', String(Math.max(1, parseInt(numSamples, 10) || 100)));
+      formData.append('auto_aggregate', 'true');
+      formData.append('share_metrics', shareStats ? 'true' : 'false');
+      formData.append(
+        'metrics_json',
+        JSON.stringify({
           client_id: effectiveClientId,
-          num_samples: Math.max(1, parseInt(numSamples, 10) || 100),
-          update_base64: base64Data,
-          metrics: {
-            client_id: effectiveClientId,
-          },
-          auto_aggregate: true,
-        };
+          share_metrics: shareStats,
+          stats_hidden: !shareStats,
+        })
+      );
+      formData.append('file', selectedFile);
 
-        const res = await apiClient.post(`/experiments/${expId}/model/upload`, payload, { timeout: 180000 });
-        setUploadStatus({
-          state: 'success',
-          message: `Model update accepted! Server updated global model weights to Round ${res.data?.round ?? 'next'}. New global model is now available for all clients.`,
-          details: res.data,
-        });
+      const res = await apiClient.post(`/experiments/${expId}/model/upload`, formData, {
+        headers: {
+          'X-Client-Id': effectiveClientId,
+          'X-Share-Metrics': shareStats ? 'true' : 'false',
+        },
+        timeout: 300000,
+      });
 
-        await loadWorkspaceData();
-        setSelectedFile(null);
-      } catch (err) {
-        setUploadStatus({
-          state: 'error',
-          message: err.response?.data?.message || err.response?.data?.detail || 'Failed to upload and aggregate model update.',
-          details: null,
-        });
-      }
-    };
+      setUploadStatus({
+        state: 'success',
+        message: `Update accepted! Global model updated to Round ${res.data?.round ?? 'next'} (${shareStats ? 'stats shared' : 'weights only — stats hidden'}).`,
+        details: res.data,
+      });
 
-    reader.readAsDataURL(selectedFile);
+      await loadWorkspaceData();
+      setSelectedFile(null);
+    } catch (err) {
+      setUploadStatus({
+        state: 'error',
+        message: err.response?.data?.message || err.response?.data?.detail || err.message || 'Failed to upload model update.',
+        details: null,
+      });
+    }
   };
 
   const handleRequestMia = async () => {
@@ -254,7 +241,7 @@ const ClientWorkspace = () => {
       setMiaNote('');
       setMiaReqState({
         status: 'success',
-        message: 'MIA report request sent to administrator. You will see it below once the admin evaluates and dispatches it.',
+        message: 'MIA report request sent to administrator. Approved reports appear below.',
       });
       await loadWorkspaceData();
     } catch (err) {
@@ -282,78 +269,77 @@ const ClientWorkspace = () => {
     }
   };
 
+  const anyVisibleStats = mySubmissions.some((c) => !c.stats_hidden && (c.loss != null || c.accuracy != null));
+
   return (
     <Box>
       <PageHeader
-        title="Client Workspace & Federated Hub"
-        subtitle="Log in, download the latest global model, run local inference or finetuning on private data, upload updates, and request MIA privacy reports."
+        title="Old Experiments & Federated Rounds"
+        subtitle="Select an experiment, run local DP-SGD epochs in your terminal, upload weight updates, and request MIA reports from the admin."
         icon={<DeviceHubRoundedIcon />}
         actions={(
           <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
             <Button size="small" variant="outlined" startIcon={<RefreshRoundedIcon />} onClick={loadWorkspaceData}>
-              Refresh state
+              Refresh
             </Button>
-            {activeExperiment && <StatusChip status={activeExperiment.status} />}
+            {activeExperiment && <StatusChip status={federatedStatus?.status || activeExperiment.status} />}
           </Stack>
         )}
       />
 
-      {/* Overview Stat Tiles */}
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: 'repeat(2, 1fr)', md: 'repeat(4, 1fr)' }, mb: 3 }}>
-        <StatTile label="Architecture" value="DECOUPLED" hint="Separate Client & Server Hosts" accent="info" />
-        <StatTile label="Private Data" value="LOCAL ONLY" hint="Zero sensitive raw records transmitted" accent="success" />
-        <StatTile label="Current Global Model" value={activeExperiment ? `Round ${currentRound}` : '—'} hint="Shared across all clients" accent="primary" />
-        <StatTile label="Payload Transferred" value={latestCommRecord?.round_upload_bytes ? `${(latestCommRecord.round_upload_bytes / 1024).toFixed(1)} KiB` : 'Weights only'} hint="Only model parameters uploaded" accent="warning" />
+        <StatTile label="Boundary" value="LOCAL ONLY" hint="Zero raw records transmitted" accent="success" />
+        <StatTile label="Current Global Model" value={activeExperiment ? `Round ${currentRound} / ${totalRounds}` : '—'} hint="Shared checkpoint" accent="primary" />
+        <StatTile label="Local Protection" value="DP-SGD" hint="Clip + Gaussian noise on client & server" accent="info" />
+        <StatTile label="Metric Telemetry" value="OPT-IN" hint="Hidden from dashboards unless shared" accent="warning" />
       </Box>
 
       <Alert severity="info" icon={<ShieldRoundedIcon />} sx={{ mb: 3 }}>
-        <strong>Separate Client &amp; Admin Server Boundary:</strong> You are on the Client Edge Workspace. Model inference, dataset loading, and local finetuning run strictly inside your client host/server — the Admin server <strong>cannot monitor your local training process or access your private dataset</strong>. Admin visibility begins only when you choose to upload your trained weight update.
+        <strong>Client Privacy Guarantee:</strong> Local training runs strictly on your terminal. If you keep stats hidden, <strong>neither client nor admin dashboards display training loss or accuracy</strong> — only weight deltas are aggregated with DP-FedAvg.
       </Alert>
 
       <Stack spacing={3}>
-        {/* Experiment Selector if multiple exist */}
-        {experiments.length > 0 && (
-          <Panel title="Active Global Experiment">
+        {experiments.length > 0 ? (
+          <Panel title="Select Experiment">
             <TextField
               select
               fullWidth
               size="small"
-              label="Selected Experiment"
+              label="Experiment"
               value={expId || ''}
               onChange={(e) => setSelectedExpId(e.target.value)}
             >
               {experiments.map((exp) => (
                 <MenuItem key={exp.id} value={exp.id}>
-                  {exp.name || exp.id} · {exp.status} · Round {exp.currentRound ?? 0}
+                  {exp.name || exp.id} · {exp.status} · Round {exp.currentRound ?? 0}/{exp.totalRounds ?? 3}
                 </MenuItem>
               ))}
             </TextField>
           </Panel>
-        )}
-
-        {experiments.length === 0 && (
+        ) : (
           <Alert severity="info">
-            No federated experiments have been started yet. Ask the administrator to create an experiment to begin.
+            No experiments started yet. Open <strong>New Experiment</strong> in the sidebar to start one.
           </Alert>
         )}
 
-        {/* 1. Global Model Download */}
+        {/* 1. Global Model & Script Download */}
         <Panel
-          title="1. Download Latest Global Model"
-          subtitle="Download the current global model artifact (.pt) to use locally for anomaly prediction OR finetune on your private dataset."
+          title="1. Download Global Model & Terminal Finetuning Script"
+          subtitle="Run 4-5 DP-SGD epochs locally across 3 rounds via terminal, choosing whether to show or hide training stats."
         >
           <Stack spacing={2}>
-            <Typography variant="body2" color="text.secondary">
-              Whenever any client uploads local updates, the server aggregates them and makes the updated global weights available right here for every client.
-            </Typography>
-
             {downloadStatus.message && (
               <Alert severity={downloadStatus.state === 'error' ? 'error' : 'success'}>
                 {downloadStatus.message}
               </Alert>
             )}
+            {scriptStatus.message && (
+              <Alert severity={scriptStatus.state === 'error' ? 'error' : 'success'}>
+                {scriptStatus.message}
+              </Alert>
+            )}
 
-            <Box sx={{ display: 'flex', gap: 2, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
               <Button
                 variant="contained"
                 startIcon={<DownloadRoundedIcon />}
@@ -362,142 +348,47 @@ const ClientWorkspace = () => {
               >
                 {downloadStatus.state === 'loading' ? 'Preparing Download…' : `Download Global Model (Round ${currentRound})`}
               </Button>
-              {activeExperiment && (
-                <Typography variant="caption" color="text.secondary">
-                  Artifact: {activeExperiment.id}-round-{currentRound}-global-model.pt
-                </Typography>
-              )}
+              <Button
+                variant="outlined"
+                startIcon={<TerminalRoundedIcon />}
+                onClick={handleDownloadClientScript}
+                disabled={!activeExperiment || scriptStatus.state === 'loading'}
+              >
+                {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Finetuning Script (.py)'}
+              </Button>
+            </Stack>
+
+            <Box
+              sx={{
+                p: 2,
+                bgcolor: 'grey.900',
+                color: 'grey.100',
+                borderRadius: 1.5,
+                fontFamily: 'monospace',
+                fontSize: '0.85rem',
+                lineHeight: 1.6,
+                overflowX: 'auto',
+              }}
+            >
+              <div># Weights only (terminal prints everything locally; stats hidden from Client &amp; Admin dashboards):</div>
+              <div style={{ color: '#4ade80' }}>
+                python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --server {originUrl} --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 5 --no-stats
+              </div>
+              <br />
+              <div># Finetune &amp; explicitly share local stats (--share-stats) OR train offline (--no-upload) for Step 2 upload button:</div>
+              <div style={{ color: '#4ade80' }}>
+                python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --server {originUrl} --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 5 --no-upload
+              </div>
             </Box>
           </Stack>
         </Panel>
 
-        {/* 2. Use or Finetune Locally */}
+        {/* 2. Upload Model Update Button */}
         <Panel
-          title="2. Use Locally OR Finetune on Private Data"
-          subtitle="Choose inference-only (use the model) or local finetuning + upload on your machine without exposing raw data."
+          title="2. Upload Weight Update (.pt)"
+          subtitle="Upload your locally saved client update file (e.g., client1-update.pt) to trigger DP-FedAvg aggregation on the admin backend."
         >
           <Stack spacing={2}>
-            <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-start' }}>
-              <ShieldRoundedIcon color="success" sx={{ fontSize: 28 }} />
-              <Box>
-                <Typography fontWeight={700}>Complete Data Privacy by Design</Typography>
-                <Typography variant="body2" color="text.secondary">
-                  Both local anomaly detection and local finetuning happen strictly inside your client computer.
-                  Raw telemetry never leaves your environment.
-                </Typography>
-              </Box>
-            </Box>
-
-            <Divider />
-
-            <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-start' }}>
-              <TerminalRoundedIcon color="primary" sx={{ fontSize: 28 }} />
-              <Box sx={{ width: '100%' }}>
-                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' }, mb: 1.5 }}>
-                  <Box>
-                    <Typography fontWeight={700}>
-                      Client Training &amp; Inference Code (Run on your device)
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      Download a standalone script pre-configured for this experiment — predict anomalies to <code>.csv</code>/<code>.json</code> or finetune with Gaussian DP noise on your own CSV/NumPy dataset or <code>--demo-data</code>.
-                    </Typography>
-                  </Box>
-                  <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<DownloadRoundedIcon />}
-                      onClick={handleDownloadSampleTelemetry}
-                      sx={{ whiteSpace: 'nowrap' }}
-                    >
-                      Download Sample Telemetry (.csv)
-                    </Button>
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<DownloadRoundedIcon />}
-                      onClick={() => handleDownloadClientScript('predict')}
-                      disabled={!activeExperiment || scriptStatus.state === 'loading'}
-                      sx={{ whiteSpace: 'nowrap' }}
-                    >
-                      {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Prediction Script (.py)'}
-                    </Button>
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<DownloadRoundedIcon />}
-                      onClick={() => handleDownloadClientScript('')}
-                      disabled={!activeExperiment || scriptStatus.state === 'loading'}
-                      sx={{ whiteSpace: 'nowrap' }}
-                    >
-                      {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Finetuning Script (.py)'}
-                    </Button>
-                  </Stack>
-                </Stack>
-                {scriptStatus.message && (
-                  <Alert severity={scriptStatus.state === 'error' ? 'error' : 'success'} sx={{ mb: 1.5 }}>
-                    {scriptStatus.message}
-                  </Alert>
-                )}
-                <Box
-                  sx={{
-                    p: 2,
-                    bgcolor: 'grey.900',
-                    color: 'grey.100',
-                    borderRadius: 1.5,
-                    fontFamily: 'monospace',
-                    fontSize: '0.85rem',
-                    lineHeight: 1.6,
-                    overflowX: 'auto',
-                  }}
-                >
-                  <div># Option 0 — Interactive guided script (type &quot;demo&quot; at dataset prompt, or pass --demo-data):</div>
-                  <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py
-                  </div>
-                  <br />
-                  <div># Option A — Run local anomaly prediction and export predictions (.csv + .json):</div>
-                  <div style={{ color: '#4ade80' }}>
-                    python sentryfl_predict_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv --out-csv predictions.csv
-                  </div>
-                  <br />
-                  <div># Option B — Finetune locally with Gaussian DP noise (no upload; then upload .pt in Step 3):</div>
-                  <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --model {expId || '<EXP_ID>'}-round-{currentRound}-global-model.pt --data private_telemetry.csv --epochs 2 --no-upload --out {expId ? String(expId).slice(0, 8) : '<EXP>'}-update.pt
-                  </div>
-                  <br />
-                  <div># Option C — Finetune locally (Gaussian DP applied before upload) and upload weights automatically:</div>
-                  <div style={{ color: '#4ade80' }}>
-                    python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode auto --server http://localhost --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 2
-                  </div>
-                </Box>
-              </Box>
-            </Box>
-          </Stack>
-        </Panel>
-
-        {/* 3. Upload Model Update and Aggregate */}
-        <Panel
-          title="3. Upload Model Update & Aggregate Weights"
-          subtitle="Upload your locally trained weights (.pt) to update the global model on the server."
-        >
-          <Stack spacing={2.5}>
-            <Typography variant="body2" color="text.secondary">
-              When you upload your model update, the server applies the federated aggregation formula:
-            </Typography>
-
-            <Box sx={{ p: 2, bgcolor: 'action.hover', borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
-              <Typography variant="subtitle2" fontWeight={700} gutterBottom>
-                Federated Learning Aggregation Formulas:
-              </Typography>
-              <Typography variant="body2" fontFamily="monospace" sx={{ mb: 1 }}>
-                • FedAvg: θ(t+1) = ∑ [ (n_k / N) * θ_k ]
-              </Typography>
-              <Typography variant="body2" fontFamily="monospace">
-                • DP-FedAvg: Δ_k = θ_k - θ(t), clip(Δ_k, C) + Gaussian Noise, θ(t+1) = θ(t) + Δ_avg
-              </Typography>
-            </Box>
-
             {uploadStatus.message && (
               <Alert
                 severity={uploadStatus.state === 'error' ? 'error' : uploadStatus.state === 'success' ? 'success' : 'info'}
@@ -508,7 +399,7 @@ const ClientWorkspace = () => {
 
             <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
               <TextField
-                label="Client ID / Node Name"
+                label="Client ID"
                 value={clientId}
                 onChange={(e) => setClientId(e.target.value)}
                 size="small"
@@ -521,9 +412,13 @@ const ClientWorkspace = () => {
                 onChange={(e) => setNumSamples(e.target.value)}
                 size="small"
                 sx={{ flex: 1 }}
-                helperText="Weight factor for FedAvg formula"
               />
             </Stack>
+
+            <FormControlLabel
+              control={<Switch checked={shareStats} onChange={(e) => setShareStats(e.target.checked)} />}
+              label="Share local loss/accuracy stats with Admin dashboard (turn OFF to upload weights only)"
+            />
 
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
               <input
@@ -540,7 +435,7 @@ const ClientWorkspace = () => {
                   </Button>
                 </label>
                 <Typography variant="body2" color={selectedFile ? 'text.primary' : 'text.secondary'}>
-                  {selectedFile ? selectedFile.name : 'No file chosen'}
+                  {selectedFile ? `${selectedFile.name} (${(selectedFile.size / 1024).toFixed(1)} KiB)` : 'No file chosen'}
                 </Typography>
               </Box>
 
@@ -548,7 +443,7 @@ const ClientWorkspace = () => {
                 variant="contained"
                 color="primary"
                 onClick={handleUpload}
-                disabled={!selectedFile || uploadStatus.state === 'loading'}
+                disabled={!selectedFile || !expId || uploadStatus.state === 'loading'}
                 sx={{ alignSelf: 'flex-start', mt: 1 }}
                 startIcon={uploadStatus.state === 'loading' ? <CircularProgress size={18} color="inherit" /> : <CheckCircleRoundedIcon />}
               >
@@ -558,10 +453,10 @@ const ClientWorkspace = () => {
           </Stack>
         </Panel>
 
-        {/* 4. Request & Receive MIA Reports from Admin */}
+        {/* 3. MIA Reports */}
         <Panel
-          title="4. Membership Inference Attack (MIA) Privacy Reports"
-          subtitle="Request an official MIA privacy leakage report from the administrator and download completed reports."
+          title="3. Request & View MIA Privacy Reports"
+          subtitle="Request an empirical Membership Inference Attack report; once approved by Admin, results reflect here automatically."
         >
           <Stack spacing={2}>
             {miaReqState.message && (
@@ -573,7 +468,7 @@ const ClientWorkspace = () => {
             <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} useFlexGap flexWrap="wrap" sx={{ alignItems: { sm: 'center' } }}>
               <TextField
                 label="Request Note (Optional)"
-                placeholder="e.g., Requesting MIA privacy leakage evaluation after Round upload"
+                placeholder="e.g., Requesting MIA evaluation after Round upload"
                 value={miaNote}
                 onChange={(e) => setMiaNote(e.target.value)}
                 size="small"
@@ -594,11 +489,11 @@ const ClientWorkspace = () => {
             <Divider />
 
             <Typography variant="subtitle2" fontWeight={700}>
-              My MIA Report Requests &amp; Received Reports
+              My MIA Report Requests &amp; Approved Reports
             </Typography>
             {miaRequests.length === 0 ? (
               <Typography variant="body2" color="text.secondary">
-                No MIA report requests submitted yet. Click &ldquo;Request MIA Report from Admin&rdquo; above to request a privacy audit.
+                No MIA report requests submitted yet.
               </Typography>
             ) : (
               <Stack spacing={1.5}>
@@ -622,7 +517,7 @@ const ClientWorkspace = () => {
                         </Box>
                         <Chip
                           size="small"
-                          label={reqItem.status === 'sent' ? 'Sent by Admin' : reqItem.status === 'rejected' ? 'Declined' : 'Pending Admin'}
+                          label={reqItem.status === 'sent' ? 'Approved & Sent by Admin' : reqItem.status === 'rejected' ? 'Declined' : 'Pending Admin Approval'}
                           color={reqItem.status === 'sent' ? 'success' : reqItem.status === 'rejected' ? 'error' : 'warning'}
                         />
                       </Stack>
@@ -675,36 +570,40 @@ const ClientWorkspace = () => {
           </Stack>
         </Panel>
 
-        {/* 5. My Submitted Updates (Strict client isolation: hides other clients' runs/metrics) */}
-        <Panel title="My Submitted Updates" subtitle="Weight updates submitted by your account for this global model.">
+        {/* 4. My Submitted Updates (respecting no-show stats) */}
+        <Panel title="My Submitted Updates" subtitle="Updates you contributed to this global model.">
           {mySubmissions.length === 0 ? (
             <Typography color="text.secondary">
-              No updates submitted by {ownClientId} yet. Run your downloaded finetuning script or upload weights above.
+              No updates submitted by {ownClientId} yet.
             </Typography>
           ) : (
             <Stack spacing={1}>
-              {mySubmissions.map((client, idx) => (
-                <Box
-                  key={`${client.client_id}-${client.round ?? idx}-${idx}`}
-                  sx={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    gap: 2,
-                    alignItems: 'center',
-                    p: 1.5,
-                    borderRadius: 2,
-                    bgcolor: 'action.hover',
-                  }}
-                >
-                  <Box>
-                    <Typography fontWeight={700}>{client.client_id} · Round {client.round ?? '—'}</Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {client.num_samples} local samples · loss {client.loss == null ? '—' : Number(client.loss).toFixed(4)}
-                    </Typography>
+              {mySubmissions.map((client, idx) => {
+                const isHidden = Boolean(client.stats_hidden) || client.loss == null;
+                return (
+                  <Box
+                    key={`${client.client_id}-${client.round ?? idx}-${idx}`}
+                    sx={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 2,
+                      alignItems: 'center',
+                      p: 1.5,
+                      borderRadius: 2,
+                      bgcolor: 'action.hover',
+                    }}
+                  >
+                    <Box>
+                      <Typography fontWeight={700}>{client.client_id} · Round {client.round ?? '—'}</Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {client.num_samples} local samples
+                        {anyVisibleStats && !isHidden && client.loss != null ? ` · loss ${Number(client.loss).toFixed(4)}` : ' · weights only (stats hidden)'}
+                      </Typography>
+                    </Box>
+                    <Chip size="small" label={client.status || 'accepted'} color={client.status === 'accepted' ? 'success' : 'primary'} />
                   </Box>
-                  <Chip size="small" label={client.status || 'accepted'} color={client.status === 'accepted' ? 'success' : 'primary'} />
-                </Box>
-              ))}
+                );
+              })}
             </Stack>
           )}
         </Panel>

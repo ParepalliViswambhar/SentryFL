@@ -577,13 +577,20 @@ class AggregationServer:
         """
         logger.debug("Performing DP-FedAvg aggregation (clip delta + Gaussian noise)")
 
-        # Reference global params at round start; fall back to current model params.
+        # Reference global params at round start; only materialize keys actually
+        # present in submitted updates so frozen backbone weights aren't cloned.
         if self._round_global is not None:
             reference = self._round_global
         else:
+            submitted_keys = {
+                name
+                for update in self.pending_updates.values()
+                for name in update['parameters'].keys()
+            }
             reference = {
-                name: p.detach().clone().cpu()
+                name: p.detach().cpu()
                 for name, p in self.global_model.named_parameters()
+                if name in submitted_keys
             }
 
         # Form per-client deltas over the parameter names the clients actually sent
@@ -677,16 +684,24 @@ class AggregationServer:
                 return self._dp_fedavg_aggregate()
             return self._fedavg_aggregate()
 
-        pre_state = {
-            k: v.detach().cpu().clone() for k, v in self.global_model.state_dict().items()
+        orig_pending = dict(self.pending_updates)
+        submitted_keys = {
+            name
+            for update in orig_pending.values()
+            for name in update['parameters'].keys()
         }
-        named_pre = {
+        has_validation = self._validation_data is not None and self._validation_labels is not None
+        pre_state = (
+            {k: v.detach().cpu().clone() for k, v in self.global_model.state_dict().items()}
+            if has_validation
+            else None
+        )
+        ref_params = {
             name: param.detach().cpu().clone()
             for name, param in self.global_model.named_parameters()
+            if name in submitted_keys
         }
-        ref_params = named_pre
 
-        orig_pending = dict(self.pending_updates)
         clean_updates, rejected_map, diag = filter_byzantine_cohort(
             orig_pending,
             reference_params=ref_params,
@@ -701,7 +716,11 @@ class AggregationServer:
             self._last_round_rejected = True
             self._last_accepted_count = 0
             self._last_rejection_reason = "; ".join(rejected_map.values()) or "all_updates_rejected_by_byzantine_filter"
-            return pre_state
+            return (
+                pre_state
+                if pre_state is not None
+                else {k: v.detach().cpu().clone() for k, v in self.global_model.state_dict().items()}
+            )
 
         saved_budget_sd = (
             self.privacy_budget.state_dict()
@@ -712,20 +731,20 @@ class AggregationServer:
         self.pending_updates = clean_updates
         try:
             if self.dp_fedavg is not None:
-                self._round_global = {k: v.clone() for k, v in ref_params.items()}
+                self._round_global = ref_params
                 aggregated_params = self._dp_fedavg_aggregate()
             else:
                 aggregated_params = self._byzantine_robust_aggregate()
         finally:
             self.pending_updates = orig_pending
 
-        if self._validation_data is not None and self._validation_labels is not None:
+        if has_validation:
             baseline = self._validation_baseline
             if baseline is None:
                 baseline = evaluate_model_metrics(
                     self.global_model, self._validation_data, self._validation_labels, device=self.device
                 )
-            candidate_state = copy.deepcopy(pre_state)
+            candidate_state = dict(pre_state)
             for name, param in aggregated_params.items():
                 if name in candidate_state:
                     candidate_state[name] = param.detach().cpu().clone()

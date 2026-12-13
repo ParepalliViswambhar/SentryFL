@@ -214,13 +214,20 @@ class MainTrainer:
         # 1. Load and partition data
         logger.info("Step 1/6: Loading and partitioning dataset...")
         self._load_and_partition_data()
+        if self.stop_event is not None and self.stop_event.is_set():
+            logger.info("Setup aborted early (stop requested after data load)")
+            return
         
         # 2. Prepare the shared model for QAT before cloning it to clients.
         if self.optimization_config.get('quantization_enabled', False):
             qat_engine = QuantizationEngine(self.model, device=self.device)
-            self.model = qat_engine.prepare_model_for_qat()
+            self.model = qat_engine.prepare_model_for_qat(inplace=True)
+            del qat_engine
             self.quantization_aware_training = True
             logger.info("INT8 quantization-aware training enabled for client and server models")
+        if self.stop_event is not None and self.stop_event.is_set():
+            logger.info("Setup aborted early (stop requested after QAT setup)")
+            return
 
         # 3. Initialize federated clients (skipped in remote collaborative mode
         # where real external client machines train and upload updates).
@@ -229,10 +236,16 @@ class MainTrainer:
             self._initialize_clients()
         else:
             logger.info("Step 2/6: Remote federation mode; skipping in-process simulated clients")
+        if self.stop_event is not None and self.stop_event.is_set():
+            logger.info("Setup aborted early (stop requested after client setup)")
+            return
         
         # 4. Initialize aggregation server
         logger.info("Step 3/6: Initializing aggregation server...")
         self._initialize_server()
+        if self.stop_event is not None and self.stop_event.is_set():
+            logger.info("Setup aborted early (stop requested after server setup)")
+            return
         
         # 5. Setup privacy modules. Client-side Opacus DP-SGD is only used in the
         # legacy record-level mechanism; DP-FedAvg adds noise server-side (already
@@ -245,6 +258,9 @@ class MainTrainer:
                         "skipping client Opacus attach...")
         else:
             logger.info("Step 4/6: Differential privacy disabled, skipping...")
+        if self.stop_event is not None and self.stop_event.is_set():
+            logger.info("Setup aborted early (stop requested after privacy setup)")
+            return
 
         # 6. Setup ADMS modules (legacy parameter-efficiency baseline). LoRA/FFA-LoRA
         # are baked into the model architecture at construction, not here.
@@ -253,6 +269,9 @@ class MainTrainer:
             self._setup_adms_modules()
         else:
             logger.info(f"Step 5/6: peft_method={self.peft_method}; ADMS masking not used...")
+        if self.stop_event is not None and self.stop_event.is_set():
+            logger.info("Setup aborted early (stop requested after ADMS setup)")
+            return
         
         # 7. Initialize experiment infrastructure
         logger.info("Step 6/6: Initializing checkpoint manager and experiment logger...")
@@ -670,6 +689,8 @@ class MainTrainer:
         selection_ratio = self.param_efficiency_config['selection_ratio']
         
         for client in self.clients:
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
             adms_module = ADMSModule(
                 model=client.model,
                 selection_ratio=selection_ratio
@@ -681,7 +702,10 @@ class MainTrainer:
                 anomaly_loader=client.load_local_data(),
                 criterion=client.criterion,
                 device=self.device,
+                stop_event=self.stop_event,
             )
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
             adms_module.generate_mask()
             self.adms_modules[client.client_id] = adms_module
         
@@ -780,6 +804,41 @@ class MainTrainer:
         # ``current_round``. Continue from the next round rather than replaying
         # the completed one.
         start_round = max(1, self.current_round + 1)
+        try:
+            self._execute_training_loop(
+                start_round=start_round,
+                num_rounds=num_rounds,
+                local_epochs=local_epochs,
+                clients_per_round=clients_per_round,
+                aggregation_flow=aggregation_flow,
+            )
+            if self.stop_event is not None and self.stop_event.is_set():
+                logger.info("Training stopped early at round %s", self.current_round)
+            else:
+                # Training complete
+                logger.info("=" * 80)
+                logger.info("TRAINING COMPLETE")
+                logger.info("=" * 80)
+
+                # Final evaluation
+                self._final_evaluation()
+
+                # Convert the QAT-trained global model after federated optimization.
+                if self.config.get_section('optimization').get('quantization_enabled', False):
+                    self._quantize_final_model()
+        finally:
+            # Close logger even on failure or early stop so TensorBoard writers never leak
+            if self.experiment_logger is not None:
+                self.experiment_logger.close()
+
+    def _execute_training_loop(
+        self,
+        start_round: int,
+        num_rounds: int,
+        local_epochs: int,
+        clients_per_round: int,
+        aggregation_flow: str,
+    ) -> None:
         for round_num in range(start_round, num_rounds + 1):
             if self.stop_event is not None and self.stop_event.is_set():
                 break
@@ -798,6 +857,8 @@ class MainTrainer:
             sequential_aggregation_steps = []
             round_upload_bytes = 0  # measured serialized upload bytes this round
             for client_index, client in enumerate(selected_clients, start=1):
+                if self.stop_event is not None and self.stop_event.is_set():
+                    break
                 logger.info(f"\n--- {client.client_id} local training ---")
                 
                 # Standard FedAvg broadcasts once at the round boundary. In
@@ -899,6 +960,9 @@ class MainTrainer:
             
             # 3. Aggregate client updates. Sequential mode has already applied
             # one FedAvg update after each accepted upload.
+            if self.stop_event is not None and self.stop_event.is_set():
+                logger.info("Training stop requested during round %s; halting cleanly", round_num)
+                break
             logger.info(f"\nAggregating updates from {len(round_metrics)} clients...")
             if not round_metrics:
                 raise RuntimeError(
@@ -1080,21 +1144,6 @@ class MainTrainer:
             
             # 10. Log system metrics
             self.experiment_logger.log_system_metrics(round_num)
-        
-        # Training complete
-        logger.info("=" * 80)
-        logger.info("TRAINING COMPLETE")
-        logger.info("=" * 80)
-        
-        # Final evaluation
-        self._final_evaluation()
-
-        # Convert the QAT-trained global model after federated optimization.
-        if self.config.get_section('optimization').get('quantization_enabled', False):
-            self._quantize_final_model()
-        
-        # Close logger
-        self.experiment_logger.close()
 
     def _quantize_final_model(self):
         """Convert a copy of the trained global model to INT8 for edge inference."""

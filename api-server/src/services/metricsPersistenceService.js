@@ -95,8 +95,17 @@ const deleteExperimentMetrics = async (experimentId) => {
   await db.query('DELETE FROM experiment_metrics WHERE experiment_id = $1', [experimentId]);
 };
 
+const deleteExperimentMetricsAfterRound = async (experimentId, maxRound) => {
+  if (process.env.NODE_ENV === 'test') return;
+  await db.query(
+    'DELETE FROM experiment_metrics WHERE experiment_id = $1 AND round_number > $2',
+    [experimentId, Number(maxRound)]
+  );
+};
+
 module.exports = {
   saveMetricRecord,
   getMetricRecords,
   deleteExperimentMetrics,
+  deleteExperimentMetricsAfterRound,
 };

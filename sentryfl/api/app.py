@@ -1,12 +1,18 @@
 """FastAPI application exposing SentryFL experiment control endpoints."""
 
-import uuid
-import os
-from pathlib import Path
-from typing import Callable, Dict, Optional, Any, Union
+import asyncio
+from contextlib import asynccontextmanager
+import gc
 import json
+import os
+import shutil
+import uuid
+from pathlib import Path
+from typing import Callable, Dict, Optional, Any
 
-from fastapi import APIRouter, BackgroundTasks, FastAPI, Header, HTTPException, Query, Response, UploadFile, File, Form, Request
+from fastapi import APIRouter, BackgroundTasks, FastAPI, Header, HTTPException, Query, Response, Request
+from fastapi.responses import FileResponse
+import torch
 
 from .runner import ExperimentRunner
 from .remote_transport import RemoteClientRegistry, decode_update, parse_client_update_payload
@@ -16,6 +22,83 @@ from .schemas import (
     RemoteEnrollmentRequest,
     RemoteUpdateRequest,
 )
+
+_RUNTIME_THREADS_CONFIGURED = False
+
+
+def _configure_runtime_threads() -> None:
+    """Apply container CPU thread caps once so PyTorch/OpenMP do not bloat threads."""
+    global _RUNTIME_THREADS_CONFIGURED
+    if _RUNTIME_THREADS_CONFIGURED:
+        return
+    _RUNTIME_THREADS_CONFIGURED = True
+    raw = os.environ.get("TORCH_NUM_THREADS")
+    if not raw:
+        return
+    try:
+        num_threads = max(1, int(raw))
+        torch.set_num_threads(num_threads)
+        torch.set_num_interop_threads(1)
+    except (ValueError, RuntimeError):
+        pass
+
+
+def _evict_idle_trainers(runners: Dict[str, ExperimentRunner], keep_id: Optional[str] = None) -> None:
+    """Release least-recently-used idle trainers to keep container RAM bounded."""
+    try:
+        max_loaded = max(1, int(os.environ.get("SENTRYFL_MAX_LOADED_TRAINERS", "2")))
+    except ValueError:
+        max_loaded = 2
+    candidates = []
+    loaded_count = 0
+    for exp_id, r in runners.items():
+        if getattr(r, "trainer", None) is None:
+            continue
+        loaded_count += 1
+        if exp_id == keep_id:
+            continue
+        task = getattr(r, "_task", None)
+        if task is not None and not task.done():
+            continue
+        if not hasattr(r, "_get_state_dir") or r._get_state_dir() is None:
+            continue
+        server = getattr(r.trainer, "aggregation_server", None)
+        if getattr(server, "pending_updates", None):
+            continue
+        candidates.append(r)
+    if loaded_count <= max_loaded:
+        return
+    candidates.sort(key=lambda item: getattr(item, "_last_used_at", 0.0))
+    for r in candidates[: loaded_count - max_loaded]:
+        try:
+            r.wait_for_weight_persistence(timeout=15.0)
+            state_dir = r._get_state_dir()
+            already_saved = (
+                getattr(r, "_last_saved_weight_round", None) == r.current_round
+                and state_dir is not None
+                and (state_dir / "global_model.pt").exists()
+            )
+            r.persist_state(save_weights=not already_saved)
+            r.release_trainer()
+        except Exception:
+            pass
+
+
+def _cleanup_after_runner_use(
+    runners: Dict[str, ExperimentRunner],
+    runner: ExperimentRunner,
+    experiment_id: str,
+) -> None:
+    """Release terminal trainers when backed by disk state, otherwise enforce LRU cap."""
+    if (
+        runner.status in ("completed", "stopped", "failed")
+        and hasattr(runner, "_get_state_dir")
+        and runner._get_state_dir() is not None
+        and hasattr(runner, "release_trainer")
+    ):
+        runner.release_trainer()
+    else:
+        _evict_idle_trainers(runners, keep_id=experiment_id)
 
 
 def _sanitize_for_json(val: Any) -> Any:
@@ -34,12 +117,49 @@ def create_app(
     runner_factory: Optional[Callable[..., ExperimentRunner]] = None,
     remote_enrollment_secret: Optional[str] = None,
 ) -> FastAPI:
+    _configure_runtime_threads()
+    runners: Dict[str, ExperimentRunner] = {}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        running_workers = [
+            r
+            for r in list(runners.values())
+            if (
+                (getattr(r, "_task", None) is not None and not r._task.done())
+                or (
+                    getattr(r.config, "federation_mode", "simulated") != "remote"
+                    and getattr(r, "status", None) in ("pending", "running", "paused")
+                )
+            )
+        ]
+        if running_workers:
+            await asyncio.gather(
+                *(r.stop(wait=True, timeout=4.0) for r in running_workers),
+                return_exceptions=True,
+            )
+        released_any = False
+        for r in list(runners.values()):
+            if hasattr(r, "wait_for_weight_persistence"):
+                try:
+                    await asyncio.to_thread(r.wait_for_weight_persistence, 10.0)
+                except Exception:
+                    pass
+            if getattr(r, "trainer", None) is not None and hasattr(r, "release_trainer"):
+                if r.release_trainer(preserve_artifact_if_memory_only=True, collect_garbage=False):
+                    released_any = True
+            elif hasattr(r, "_close_sync_client"):
+                r._close_sync_client()
+        if released_any:
+            gc.collect()
+
     application = FastAPI(
         title="SentryFL ML Backend",
         version="1.0.0",
         description="Federated learning experiment control and metrics API.",
+        lifespan=lifespan,
     )
-    runners: Dict[str, ExperimentRunner] = {}
     factory = runner_factory or ExperimentRunner
     state_root = os.environ.get("SENTRYFL_STATE_DIR")
     if state_root and Path(state_root).exists():
@@ -57,6 +177,7 @@ def create_app(
     @router.post("/train", response_model=ExperimentStatus, status_code=202)
     async def create_experiment(config: ExperimentConfig, background_tasks: BackgroundTasks):
         experiment_id = config.experiment_id or str(uuid.uuid4())
+        await asyncio.to_thread(_evict_idle_trainers, runners, keep_id=experiment_id)
         runner = factory(experiment_id, config)
         runners[experiment_id] = runner
         background_tasks.add_task(runner.start)
@@ -79,17 +200,18 @@ def create_app(
         )
         if purge:
             runner._purged = True
-        await runner.stop()
+        await runner.stop(wait=purge, timeout=2.0 if purge else 5.0)
         status = runner.get_status()
         if purge:
-            import gc
-            import shutil
             runners.pop(experiment_id, None)
-            runner._cached_artifact_bytes = None
-            state_dir = runner._get_state_dir()
-            if state_dir is not None and state_dir.exists():
-                shutil.rmtree(state_dir, ignore_errors=True)
-            gc.collect()
+            task = getattr(runner, "_task", None)
+            if task is None or task.done():
+                state_dir = runner._get_state_dir()
+                def _purge_disk_and_gc() -> None:
+                    if state_dir is not None and state_dir.exists():
+                        shutil.rmtree(state_dir, ignore_errors=True)
+                    gc.collect(0)
+                await asyncio.to_thread(_purge_disk_and_gc)
         return status
 
     @router.post("/train/{experiment_id}/pause", response_model=ExperimentStatus)
@@ -143,12 +265,24 @@ def create_app(
     @router.get("/train/{experiment_id}/model")
     async def download_model(experiment_id: str):
         """Download the current global model for local client inference."""
-        import asyncio
         runner = _get_runner(runners, experiment_id)
         try:
+            artifact_path = (
+                await asyncio.to_thread(runner.get_model_artifact_path)
+                if hasattr(runner, "get_model_artifact_path")
+                else None
+            )
+            if artifact_path is not None:
+                _evict_idle_trainers(runners, keep_id=experiment_id)
+                return FileResponse(
+                    path=str(artifact_path),
+                    media_type="application/octet-stream",
+                    filename=f"{experiment_id}-global-model.pt",
+                )
             artifact = await asyncio.to_thread(runner.get_model_artifact)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _evict_idle_trainers(runners, keep_id=experiment_id)
         return Response(
             content=artifact,
             media_type="application/octet-stream",
@@ -208,6 +342,7 @@ def create_app(
         recorded = result.pop("_recorded_event", None)
         if recorded and hasattr(runner, "async_emit_upload_updates"):
             await runner.async_emit_upload_updates(recorded)
+        _cleanup_after_runner_use(runners, runner, experiment_id)
         return _sanitize_for_json({
             "experiment_id": experiment_id,
             "client_id": request.client_id,
@@ -236,6 +371,10 @@ def create_app(
         samples = int(request.headers.get("x-num-samples") or 100)
         metrics = {}
         auto_aggregate = True
+        share_metrics: Optional[bool] = None
+        share_hdr = request.headers.get("x-share-metrics")
+        if share_hdr is not None:
+            share_metrics = str(share_hdr).lower() in ("true", "1", "yes")
         params = None
         upload_bytes = 0
 
@@ -257,6 +396,9 @@ def create_app(
             auto_agg_val = form.get("auto_aggregate")
             if auto_agg_val is not None:
                 auto_aggregate = str(auto_agg_val).lower() in ("true", "1", "yes")
+            share_form_val = form.get("share_metrics")
+            if share_form_val is not None:
+                share_metrics = str(share_form_val).lower() in ("true", "1", "yes")
 
             file_field = form.get("file")
             if file_field is not None and hasattr(file_field, "read"):
@@ -283,6 +425,10 @@ def create_app(
                 samples = data.get("num_samples", samples)
                 metrics.update(data.get("metrics", {}))
                 auto_aggregate = data.get("auto_aggregate", auto_aggregate)
+                if "share_metrics" in data:
+                    share_metrics = bool(data.get("share_metrics"))
+                elif "share_metrics" in (data.get("metrics") or {}):
+                    share_metrics = bool(data["metrics"]["share_metrics"])
                 update_b64 = data.get("update_base64")
                 if not update_b64:
                     raise ValueError("JSON request must include update_base64")
@@ -304,6 +450,10 @@ def create_app(
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        if share_metrics is False:
+            metrics["share_metrics"] = False
+            metrics["stats_hidden"] = True
+
         import asyncio
         result = await asyncio.to_thread(
             runner.process_client_upload,
@@ -313,6 +463,7 @@ def create_app(
             metrics=metrics,
             auto_aggregate=auto_aggregate,
             upload_bytes=upload_bytes,
+            share_metrics=share_metrics,
         )
         if not result.get("accepted"):
             raise HTTPException(status_code=422, detail=result.get("error", "update rejected by aggregation server"))
@@ -320,6 +471,7 @@ def create_app(
         recorded = result.pop("_recorded_event", None)
         if recorded and hasattr(runner, "async_emit_upload_updates"):
             await runner.async_emit_upload_updates(recorded)
+        _cleanup_after_runner_use(runners, runner, experiment_id)
 
         return _sanitize_for_json({
             "experiment_id": experiment_id,
@@ -333,13 +485,13 @@ def create_app(
 
     @router.post("/train/{experiment_id}/aggregate")
     async def trigger_aggregation(experiment_id: str):
-        import asyncio
         runner = _get_runner(runners, experiment_id)
         if hasattr(runner, "trigger_manual_aggregation"):
             agg_res = await asyncio.to_thread(runner.trigger_manual_aggregation)
             recorded = agg_res.pop("_recorded_event", None)
             if recorded and hasattr(runner, "async_emit_upload_updates"):
                 await runner.async_emit_upload_updates(recorded)
+            _cleanup_after_runner_use(runners, runner, experiment_id)
             return _sanitize_for_json(agg_res)
         server = getattr(getattr(runner, "trainer", None), "aggregation_server", None)
         if server is None or not server.pending_updates:
@@ -362,12 +514,51 @@ def create_app(
     @router.post("/train/{experiment_id}/mia/evaluate")
     async def evaluate_mia(experiment_id: str):
         """Run empirical MIA & privacy report evaluation on the current global model."""
-        import asyncio
         runner = _get_runner(runners, experiment_id)
         if not hasattr(runner, "evaluate_mia_report"):
             raise HTTPException(status_code=501, detail="MIA evaluation not supported by runner")
         report = await asyncio.to_thread(runner.evaluate_mia_report)
+        _cleanup_after_runner_use(runners, runner, experiment_id)
         return _sanitize_for_json(report)
+
+    @router.get("/train/{experiment_id}/versions")
+    async def get_model_versions(experiment_id: str):
+        """List saved round snapshots, contributors, and revert history for an experiment."""
+        runner = _get_runner(runners, experiment_id)
+        if not hasattr(runner, "get_model_versions"):
+            return {
+                "experiment_id": experiment_id,
+                "current_round": runner.current_round,
+                "total_rounds": getattr(runner.config, "num_rounds", 0),
+                "status": runner.status,
+                "contributors": [],
+                "revert_history": [],
+                "versions": [],
+            }
+        return _sanitize_for_json(runner.get_model_versions())
+
+    @router.post("/train/{experiment_id}/revert")
+    async def revert_global_model(experiment_id: str, request: Request):
+        """Revert the experiment's active global model back to a saved earlier round."""
+        runner = _get_runner(runners, experiment_id)
+        if not hasattr(runner, "revert_to_round"):
+            raise HTTPException(status_code=501, detail="Model rollback not supported by runner")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if "target_round" not in body:
+            raise HTTPException(status_code=400, detail="target_round is required")
+        try:
+            result = await asyncio.to_thread(
+                runner.revert_to_round,
+                target_round=int(body["target_round"]),
+                reason=body.get("reason"),
+                admin_username=str(body.get("admin_username") or "admin"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _sanitize_for_json(result)
 
     @router.get("/health")
     async def health_check():

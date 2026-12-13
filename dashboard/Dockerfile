@@ -15,6 +15,9 @@ RUN npm run build
 FROM nginx:1.27-alpine
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+# Static SPA container needs only a single nginx worker rather than auto (1 per host CPU)
+RUN sed -i 's/^worker_processes.*/worker_processes  1;/' /etc/nginx/nginx.conf
+STOPSIGNAL SIGTERM
 
 EXPOSE 80
 

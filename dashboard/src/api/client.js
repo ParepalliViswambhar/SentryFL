@@ -44,6 +44,11 @@ apiClient.interceptors.request.use(
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
+
+    // Allow the browser to generate the multipart boundary when uploading FormData.
+    if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
+      delete config.headers['Content-Type'];
+    }
     
     // Log requests in development
     if (import.meta.env.VITE_DEBUG === 'true') {

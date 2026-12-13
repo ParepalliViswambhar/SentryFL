@@ -39,6 +39,10 @@ const adminReviewSchema = Joi.object({
   admin_note: Joi.string().max(500).allow('').optional(),
 });
 
+const directEvaluateSchema = Joi.object({
+  experiment_id: Joi.string().uuid().required(),
+});
+
 async function resolveExperimentExists(experimentId) {
   const cached = experimentCache.get(`experiment:${experimentId}`);
   if (cached) return cached;
@@ -351,6 +355,30 @@ router.get(
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', `attachment; filename="mia-report-${requestId}.json"`);
     return res.status(200).send(body);
+  })
+);
+
+/**
+ * POST /api/mia-reports/evaluate
+ * Admin directly generates an empirical MIA evaluation report on an experiment's global model.
+ */
+router.post(
+  '/evaluate',
+  authenticate,
+  requireAdmin,
+  validateBody(directEvaluateSchema),
+  asyncHandler(async (req, res) => {
+    const { experiment_id } = req.body;
+    const experiment = await resolveExperimentExists(experiment_id);
+    if (!experiment) {
+      throw new AppError('Experiment not found', 404, { experiment_id });
+    }
+    const report = await computeMiaReportPayload(experiment_id, experiment);
+    report.generated_by = req.user.username;
+    return res.status(200).json({
+      message: 'Empirical MIA evaluation completed.',
+      report,
+    });
   })
 );
 

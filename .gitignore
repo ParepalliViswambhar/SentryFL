@@ -110,6 +110,11 @@ yarn.lock
 tmp/
 temp/
 *.tmp
+test_output/
+sentryfl_client_*.py
+sentryfl_predict_*.py
+*-predictions.json
+.sentryfl_scaler_*.json
 
 # Credentials and secrets
 CREDENTIALS.md

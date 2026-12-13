@@ -101,6 +101,7 @@ class ExperimentLogger:
         # System monitoring
         self.process = psutil.Process()
         self.peak_memory_mb = 0.0
+        self._closed = False
         
         # Log initialization
         self._log_initialization()
@@ -514,18 +515,25 @@ class ExperimentLogger:
         
         Ensures all data is written to disk and TensorBoard is properly closed.
         """
-        # Export final data
-        self.export_to_json()
-        self.export_all_csv()
-        
-        # Close TensorBoard writer
-        if self.tensorboard_writer:
-            self.tensorboard_writer.close()
-        
-        # Write final summary
-        summary_file = self.log_dir / "summary.json"
-        with open(summary_file, 'w') as f:
-            json.dump(self.get_summary(), f, indent=2, default=_json_default)
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            # Export final data
+            self.export_to_json()
+            self.export_all_csv()
+
+            # Write final summary
+            summary_file = self.log_dir / "summary.json"
+            with open(summary_file, 'w') as f:
+                json.dump(self.get_summary(), f, indent=2, default=_json_default)
+        finally:
+            # Always close TensorBoard writer so its background file-writer thread exits
+            if self.tensorboard_writer is not None:
+                try:
+                    self.tensorboard_writer.close()
+                finally:
+                    self.tensorboard_writer = None
     
     def __enter__(self):
         """Context manager entry."""

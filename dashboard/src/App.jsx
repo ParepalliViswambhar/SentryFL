@@ -1,19 +1,24 @@
 /**
  * App Component
  *
- * Root application component: providers (Redux, colour-mode/theme) and routing.
- * Routes:
- * - / : Dashboard (protected)
- * - /experiments, /experiments/new, /experiments/:id (protected)
- * - /comparison, /settings (protected)
- * - /login, /register (public)
+ * Root application component: providers (Redux, colour-mode/theme) and simplified routes.
+ * Client (4 sections):
+ * - /client (Old Experiments)
+ * - /experiments/new (New Experiment)
+ * - /client/predictions (Scripts for Predictions)
+ * - /client/feedback (Feedback of Model)
+ *
+ * Admin (3 sections):
+ * - / (Global Models & Contributors + Revert)
+ * - /admin/mia (MIA Report Generation & Approval)
+ * - /admin/feedback (Client Feedback & Rollback Triggers)
  */
 
 import { useEffect } from 'react';
 import { Navigate, Routes, Route } from 'react-router-dom';
 import { Provider, useDispatch, useSelector } from 'react-redux';
 import store from './store';
-import { verifyToken } from './store/slices/authSlice';
+import { verifyToken, selectCurrentUser } from './store/slices/authSlice';
 import { setStoreReference } from './api/client';
 import { ColorModeProvider } from './theme/ColorModeContext';
 import { getEffectiveRole } from './utils/tokenUtils';
@@ -26,23 +31,17 @@ import NotificationToast from './components/NotificationToast';
 import OfflineIndicator from './components/OfflineIndicator';
 
 // Page components
-import Dashboard from './pages/Dashboard';
+import AdminGlobalModels from './pages/AdminGlobalModels';
+import AdminMiaReports from './pages/AdminMiaReports';
+import AdminFeedback from './pages/AdminFeedback';
 import NewExperiment from './pages/NewExperiment';
-import ExperimentList from './pages/ExperimentList';
-import ExperimentDetail from './pages/ExperimentDetail';
-import Comparison from './pages/Comparison';
-import Settings from './pages/Settings';
-import Monitor from './pages/Monitor';
-import PrivacyEvaluation from './pages/PrivacyEvaluation';
-import AggregationVisualizer from './pages/AggregationVisualizer';
-import Artifacts from './pages/Artifacts';
+import ClientWorkspace from './pages/ClientWorkspace';
+import PredictionScripts from './pages/PredictionScripts';
+import ModelFeedback from './pages/ModelFeedback';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import NotFound from './pages/NotFound';
-import ClientWorkspace from './pages/ClientWorkspace';
-import { selectCurrentUser } from './store/slices/authSlice';
 
-// Set store reference for API client
 setStoreReference(store);
 
 function App() {
@@ -58,7 +57,7 @@ function App() {
               <Route path="/login" element={<Login />} />
               <Route path="/register" element={<Register />} />
 
-              {/* Protected routes - Main application */}
+              {/* Protected routes */}
               <Route
                 path="/"
                 element={
@@ -68,21 +67,16 @@ function App() {
                 }
               >
                 <Route index element={<RoleHome />} />
+                {/* Client 4 sections */}
                 <Route path="client" element={<ClientWorkspace />} />
-                <Route path="experiments">
-                  <Route index element={<AdminRoute><ExperimentList /></AdminRoute>} />
-                  <Route path="new" element={<AdminRoute><NewExperiment /></AdminRoute>} />
-                  <Route path=":id" element={<AdminRoute><ExperimentDetail /></AdminRoute>} />
-                </Route>
-                <Route path="comparison" element={<AdminRoute><Comparison /></AdminRoute>} />
-                <Route path="monitor" element={<AdminRoute><Monitor /></AdminRoute>} />
-                <Route path="privacy" element={<AdminRoute><PrivacyEvaluation /></AdminRoute>} />
-                <Route path="aggregation" element={<AdminRoute><AggregationVisualizer /></AdminRoute>} />
-                <Route path="artifacts" element={<Artifacts />} />
-                <Route path="settings" element={<AdminRoute><Settings /></AdminRoute>} />
-                {/* Authenticated catch-all: a themed 404 that keeps the app
-                    shell. Unauthenticated unknown paths fall through to
-                    PrivateRoute, which redirects them to /login. */}
+                <Route path="client/predictions" element={<PredictionScripts />} />
+                <Route path="client/feedback" element={<ModelFeedback />} />
+                <Route path="experiments/new" element={<NewExperiment />} />
+
+                {/* Admin 3 sections */}
+                <Route path="admin/mia" element={<AdminRoute><AdminMiaReports /></AdminRoute>} />
+                <Route path="admin/feedback" element={<AdminRoute><AdminFeedback /></AdminRoute>} />
+
                 <Route path="*" element={<NotFound />} />
               </Route>
             </Routes>
@@ -96,7 +90,7 @@ function App() {
 function RoleHome() {
   const user = useSelector(selectCurrentUser);
   const role = getEffectiveRole(user);
-  return role === 'admin' || !role ? <Dashboard /> : <ClientWorkspace />;
+  return role === 'admin' || !role ? <AdminGlobalModels /> : <ClientWorkspace />;
 }
 
 function AdminRoute({ children }) {

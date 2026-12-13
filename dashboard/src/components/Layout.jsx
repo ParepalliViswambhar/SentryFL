@@ -37,15 +37,12 @@ import {
 } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import MenuIcon from '@mui/icons-material/Menu';
-import DashboardIcon from '@mui/icons-material/Dashboard';
 import AddIcon from '@mui/icons-material/Add';
-import ExperimentIcon from '@mui/icons-material/Science';
-import CompareIcon from '@mui/icons-material/CompareArrows';
-import SettingsIcon from '@mui/icons-material/Settings';
-import MonitorHeartIcon from '@mui/icons-material/MonitorHeart';
 import SecurityIcon from '@mui/icons-material/Security';
-import AccountTreeIcon from '@mui/icons-material/AccountTree';
-import Inventory2Icon from '@mui/icons-material/Inventory2';
+import HubRoundedIcon from '@mui/icons-material/HubRounded';
+import HistoryRoundedIcon from '@mui/icons-material/HistoryRounded';
+import TerminalRoundedIcon from '@mui/icons-material/TerminalRounded';
+import RateReviewRoundedIcon from '@mui/icons-material/RateReviewRounded';
 import LogoutIcon from '@mui/icons-material/Logout';
 import AccountIcon from '@mui/icons-material/AccountCircle';
 import NotificationsIcon from '@mui/icons-material/Notifications';
@@ -60,35 +57,26 @@ import useLiveExperiments from '../hooks/useLiveExperiments';
 const drawerWidth = 264;
 
 const ADMIN_NAV_ITEMS = [
-  { text: 'Overview', icon: <DashboardIcon />, path: '/' },
-  { text: 'New Experiment', icon: <AddIcon />, path: '/experiments/new' },
-  { text: 'Experiments', icon: <ExperimentIcon />, path: '/experiments' },
-  { text: 'Federated monitor', icon: <MonitorHeartIcon />, path: '/monitor' },
-  { text: 'Comparison', icon: <CompareIcon />, path: '/comparison' },
-  { text: 'Privacy evaluation', icon: <SecurityIcon />, path: '/privacy' },
-  { text: 'Aggregation lab', icon: <AccountTreeIcon />, path: '/aggregation' },
-  { text: 'Artifacts', icon: <Inventory2Icon />, path: '/artifacts' },
-  { text: 'Settings', icon: <SettingsIcon />, path: '/settings' },
+  { text: 'Global Models', icon: <HubRoundedIcon />, path: '/' },
+  { text: 'MIA Reports', icon: <SecurityIcon />, path: '/admin/mia' },
+  { text: 'Client Feedback', icon: <RateReviewRoundedIcon />, path: '/admin/feedback' },
 ];
 
 const CLIENT_NAV_ITEMS = [
-  { text: 'Client workspace', icon: <AccountTreeIcon />, path: '/client' },
-  { text: 'Artifacts', icon: <Inventory2Icon />, path: '/artifacts' },
+  { text: 'New Experiment', icon: <AddIcon />, path: '/experiments/new' },
+  { text: 'Old Experiments', icon: <HistoryRoundedIcon />, path: '/client' },
+  { text: 'Scripts for Predictions', icon: <TerminalRoundedIcon />, path: '/client/predictions' },
+  { text: 'Feedback of Model', icon: <RateReviewRoundedIcon />, path: '/client/feedback' },
 ];
 
-// Ordered longest/most-specific first so /experiments/new wins over :id.
 const PAGE_TITLES = [
-  [/^\/$/, 'Overview'],
+  [/^\/$/, 'Global Models'],
+  [/^\/admin\/mia/, 'MIA Reports'],
+  [/^\/admin\/feedback/, 'Client Feedback'],
   [/^\/experiments\/new$/, 'New Experiment'],
-  [/^\/experiments\/[^/]+$/, 'Experiment Detail'],
-  [/^\/experiments\/?$/, 'Experiments'],
-  [/^\/comparison/, 'Comparison'],
-  [/^\/monitor/, 'Federated monitor'],
-  [/^\/privacy/, 'Privacy evaluation'],
-  [/^\/aggregation/, 'Aggregation visualizer'],
-  [/^\/artifacts/, 'Artifacts & onboarding'],
-  [/^\/settings/, 'Settings'],
-  [/^\/client/, 'Client workspace'],
+  [/^\/client\/predictions/, 'Scripts for Predictions'],
+  [/^\/client\/feedback/, 'Feedback of Model'],
+  [/^\/client/, 'Old Experiments'],
 ];
 const titleFor = (pathname) => (PAGE_TITLES.find(([re]) => re.test(pathname)) || [null, 'SentryFL'])[1];
 
@@ -182,7 +170,7 @@ const Layout = () => {
             >
               <ListItemIcon sx={{ minWidth: 40 }}>{item.icon}</ListItemIcon>
               <ListItemText primary={item.text} sx={{ '& .MuiListItemText-primary': { fontWeight: 600 } }} />
-              {item.path === '/experiments' && activeExperiments.length > 0 && (
+              {item.path === '/' && activeExperiments.length > 0 && (
                 <Badge
                   color="primary"
                   badgeContent={activeExperiments.length}
@@ -218,7 +206,7 @@ const Layout = () => {
                     <ListItemButton
                       key={exp.id}
                       onClick={() => {
-                        navigate(`/experiments/${exp.id}`);
+                        navigate('/');
                         if (isMobile) handleDrawerToggle();
                       }}
                       sx={{ borderRadius: 2, py: 0.75, alignItems: 'center', gap: 1 }}

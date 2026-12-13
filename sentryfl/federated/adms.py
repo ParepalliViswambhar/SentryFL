@@ -9,7 +9,7 @@ Reduces communication cost by 90%+ through selective parameter updates.
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 import logging
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ class ADMSModule:
         
         logger.info(f"Initialized ADMS Module with selection_ratio={selection_ratio:.2%}")
     
-    def compute_importance(self, anomaly_loader: DataLoader, criterion: nn.Module, device: str = 'cpu'):
+    def compute_importance(self, anomaly_loader: DataLoader, criterion: nn.Module, device: str = 'cpu', stop_event: Optional[Any] = None):
         """
         Compute parameter importance on anomalous samples
         
@@ -65,6 +65,9 @@ class ADMSModule:
         total_samples = 0
         
         for batch_idx, batch in enumerate(anomaly_loader):
+            if stop_event is not None and stop_event.is_set():
+                logger.info("Aborted ADMS importance computation early (stop requested)")
+                break
             # Unpack batch (handle both (x, y) and x only formats)
             if isinstance(batch, (list, tuple)) and len(batch) == 2:
                 x, y = batch
@@ -122,23 +125,26 @@ class ADMSModule:
         if not self.importance_scores:
             raise RuntimeError("Importance scores not computed. Call compute_importance() first.")
         
-        # Flatten all importance scores
-        flat_importance = []
-        param_positions = {}  # Track which parameters contribute which values
-        current_pos = 0
-        
-        for name, score in self.importance_scores.items():
-            flat_scores = score.flatten().cpu()
-            flat_importance.extend(flat_scores.tolist())
-            param_positions[name] = (current_pos, current_pos + len(flat_scores))
-            current_pos += len(flat_scores)
-        
+        # Flatten scores as a single contiguous CPU tensor so threshold selection
+        # executes in C++ via torch.kthvalue rather than boxing 100M+ Python floats.
+        flat_tensors = [
+            score.detach().reshape(-1).cpu()
+            for score in self.importance_scores.values()
+        ]
+        all_scores = torch.cat(flat_tensors) if flat_tensors else torch.empty(0)
+        del flat_tensors
+        total_params = all_scores.numel()
+        if total_params == 0:
+            self.parameter_mask = {}
+            return self.parameter_mask
+
         # Compute threshold for top-k%
-        k = max(1, int(len(flat_importance) * self.selection_ratio))
-        sorted_importance = sorted(flat_importance, reverse=True)
-        threshold = sorted_importance[k - 1] if k <= len(sorted_importance) else sorted_importance[-1]
-        
-        logger.info(f"Selection threshold: {threshold:.6e} (top {k}/{len(flat_importance)} parameters)")
+        k = max(1, min(total_params, int(total_params * self.selection_ratio)))
+        kth_smallest = total_params - k + 1
+        threshold = float(torch.kthvalue(all_scores, kth_smallest).values.item())
+        del all_scores
+
+        logger.info(f"Selection threshold: {threshold:.6e} (top {k}/{total_params} parameters)")
         
         # Generate binary masks
         self.parameter_mask = {}
@@ -153,8 +159,8 @@ class ADMSModule:
             logger.debug(f"{name}: {selected_count}/{score.numel()} parameters selected "
                         f"({selected_count/score.numel():.2%})")
         
-        logger.info(f"Generated mask selecting {total_selected}/{len(flat_importance)} parameters "
-                   f"({total_selected/len(flat_importance):.2%})")
+        logger.info(f"Generated mask selecting {total_selected}/{total_params} parameters "
+                   f"({total_selected/total_params:.2%})")
         
         return self.parameter_mask
     

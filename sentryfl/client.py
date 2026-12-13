@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sys
+import time
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -114,23 +115,43 @@ class SentryFLClient:
         logger.info(f"Downloading global model for experiment {exp_id}...")
         artifact_bytes = None
         last_error = None
+        deadline = time.monotonic() + 180.0
 
-        for url in endpoints:
-            try:
-                headers = self._get_headers(content_type=None)
-                if requests:
-                    res = requests.get(url, headers=headers, timeout=180)
-                    if res.status_code == 200:
-                        artifact_bytes = res.content
+        while artifact_bytes is None:
+            retry_initializing = False
+            for url in endpoints:
+                try:
+                    headers = self._get_headers(content_type=None)
+                    if requests:
+                        res = requests.get(url, headers=headers, timeout=180)
+                        if res.status_code == 200:
+                            artifact_bytes = res.content
+                            break
+                        last_error = f"HTTP {res.status_code}: {res.text}"
+                        if res.status_code == 409 and (
+                            "initializing" in res.text.lower() or "not available yet" in res.text.lower()
+                        ):
+                            retry_initializing = True
+                            break
+                    else:
+                        req = urllib_request.Request(url, headers=headers)
+                        with urllib_request.urlopen(req, timeout=180) as resp:
+                            artifact_bytes = resp.read()
+                            break
+                except Exception as exc:
+                    last_error = str(exc)
+                    if "409" in last_error and (
+                        "initializing" in last_error.lower() or "not available yet" in last_error.lower()
+                    ):
+                        retry_initializing = True
                         break
-                    last_error = f"HTTP {res.status_code}: {res.text}"
-                else:
-                    req = urllib_request.Request(url, headers=headers)
-                    with urllib_request.urlopen(req, timeout=180) as resp:
-                        artifact_bytes = resp.read()
-                        break
-            except Exception as exc:
-                last_error = str(exc)
+            if artifact_bytes is not None:
+                break
+            if retry_initializing and time.monotonic() < deadline:
+                logger.info("Global model is still initializing on the server; waiting 3s before retry...")
+                time.sleep(3.0)
+                continue
+            break
 
         if not artifact_bytes:
             raise RuntimeError(f"Failed to download global model from {self.server_url}: {last_error}")
@@ -827,6 +848,7 @@ class SentryFLClient:
         experiment_id: Optional[str] = None,
         num_samples: Optional[int] = None,
         client_id: Optional[str] = None,
+        share_metrics: bool = False,
     ) -> Dict[str, Any]:
         """
         Upload local model update to the server.
@@ -844,18 +866,26 @@ class SentryFLClient:
         logger.info(f"Uploading model update from {path} to server for experiment {exp_id}...")
         raw_bytes = path.read_bytes()
 
-        # Extract samples count and training metrics if inside the artifact
-        loaded_metrics = {"loss": 0.05, "client_id": cid}
+        # Extract samples count and training metrics only when caller explicitly shares metrics
+        loaded_metrics: Dict[str, Any] = {"client_id": cid}
         try:
             loaded = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
             if isinstance(loaded, dict):
                 if "num_samples" in loaded:
                     num_samples = num_samples or loaded["num_samples"]
-                if isinstance(loaded.get("metrics"), dict):
+                if share_metrics and isinstance(loaded.get("metrics"), dict):
                     loaded_metrics.update(loaded["metrics"])
                     loaded_metrics["client_id"] = cid
         except Exception:
             pass
+
+        if not share_metrics:
+            for hidden_key in ("loss", "final_loss", "local_accuracy", "accuracy", "val_f1", "val_auc", "calibrated_threshold"):
+                loaded_metrics.pop(hidden_key, None)
+            loaded_metrics["share_metrics"] = False
+            loaded_metrics["stats_hidden"] = True
+        else:
+            loaded_metrics["share_metrics"] = True
 
         samples = num_samples or 100
         b64_payload = base64.b64encode(raw_bytes).decode("ascii")
@@ -865,6 +895,7 @@ class SentryFLClient:
             "num_samples": samples,
             "update_base64": b64_payload,
             "metrics": loaded_metrics,
+            "share_metrics": bool(share_metrics),
             "auto_aggregate": True,
         }
 
@@ -874,6 +905,18 @@ class SentryFLClient:
             f"{self.server_url}/api/experiments/{exp_id}/clients/update",
         ]
 
+        def _extract_error(raw_text: str) -> str:
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    msg = parsed.get("message") or parsed.get("detail") or parsed.get("error")
+                    if isinstance(msg, str) and msg.strip():
+                        return msg.strip()
+            except Exception:
+                pass
+            return raw_text
+
+        non_retryable_statuses = (400, 401, 403, 409, 422)
         last_error = None
         for url in endpoints:
             try:
@@ -884,14 +927,28 @@ class SentryFLClient:
                         result = res.json()
                         logger.info(f"Server acknowledged update: {result}")
                         return result
-                    last_error = f"HTTP {res.status_code}: {res.text}"
+                    detail_msg = _extract_error(res.text)
+                    last_error = f"HTTP {res.status_code}: {detail_msg}"
+                    if res.status_code in non_retryable_statuses:
+                        raise RuntimeError(f"Upload rejected (HTTP {res.status_code}) by {url}: {detail_msg}")
                 else:
                     payload = json.dumps(json_body).encode("utf-8")
                     req = urllib_request.Request(url, data=payload, headers=headers)
-                    with urllib_request.urlopen(req, timeout=180) as resp:
-                        result = json.loads(resp.read().decode("utf-8"))
-                        logger.info(f"Server acknowledged update: {result}")
-                        return result
+                    try:
+                        with urllib_request.urlopen(req, timeout=180) as resp:
+                            result = json.loads(resp.read().decode("utf-8"))
+                            logger.info(f"Server acknowledged update: {result}")
+                            return result
+                    except urllib_error.HTTPError as http_err:
+                        raw_body = http_err.read().decode("utf-8", errors="replace")
+                        detail_msg = _extract_error(raw_body)
+                        last_error = f"HTTP {http_err.code}: {detail_msg}"
+                        if http_err.code in non_retryable_statuses:
+                            raise RuntimeError(
+                                f"Upload rejected (HTTP {http_err.code}) by {url}: {detail_msg}"
+                            ) from http_err
+            except RuntimeError:
+                raise
             except Exception as exc:
                 last_error = str(exc)
 

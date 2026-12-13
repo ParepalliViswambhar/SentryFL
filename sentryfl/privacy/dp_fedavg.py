@@ -22,7 +22,9 @@ client/silo (see the PRD honesty constraints). With few clients per round the no
 term (∝ 1/num_clients) is large, so report the privacy-utility result as a frontier.
 """
 
+from functools import lru_cache
 import math
+import time
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -191,21 +193,64 @@ class PRVBudget:
         return budget
 
 
-def solve_noise_multiplier_fedavg(
+@lru_cache(maxsize=256)
+def _solve_noise_multiplier_cached(
     target_epsilon: float,
     target_delta: float,
     sample_rate: float,
     num_rounds: int,
-    accountant: str = "prv",
+    accountant: str,
 ) -> float:
-    """
-    Solve the per-round noise multiplier for DP-FedAvg to hit (target_epsilon,
-    target_delta) after ``num_rounds`` rounds at the given client sample rate.
-
-    Reuses Opacus's get_noise_multiplier by treating each round as one step
-    (steps = num_rounds). Falls back to a bisection search on PRVBudget if needed.
-    """
     from opacus.accountants.utils import get_noise_multiplier
+
+    if not _OPACUS_ACCT or target_epsilon <= 0 or target_delta <= 0 or sample_rate <= 0:
+        return float(
+            get_noise_multiplier(
+                target_epsilon=target_epsilon,
+                target_delta=target_delta,
+                sample_rate=sample_rate,
+                steps=num_rounds,
+                accountant=accountant,
+            )
+        )
+
+    def _eval_epsilon(sigma: float) -> float:
+        budget = PRVBudget(sample_rate, sigma, accountant=accountant)
+        for _ in range(num_rounds):
+            budget.step()
+        return budget.epsilon(target_delta)
+
+    # Closed-form subsampled Gaussian estimate avoids Opacus's [0..2000] sweep
+    # over tiny sigmas where PRV/RDP numerical summation is slowest and locks the GIL.
+    guess = max(
+        0.35,
+        sample_rate * math.sqrt(2.0 * num_rounds * math.log(max(1.25 / target_delta, 2.0))) / target_epsilon,
+    )
+    try:
+        hi = guess
+        while _eval_epsilon(hi) > target_epsilon and hi < 2000.0:
+            hi *= 2.0
+            time.sleep(0.005)
+        if hi >= 2000.0:
+            raise ValueError("guess exceeded upper bound")
+
+        lo = hi * 0.5
+        while lo > 0.1 and _eval_epsilon(lo) <= target_epsilon:
+            hi = lo
+            lo *= 0.5
+            time.sleep(0.005)
+
+        for _ in range(10):
+            mid = 0.5 * (lo + hi)
+            if _eval_epsilon(mid) > target_epsilon:
+                lo = mid
+            else:
+                hi = mid
+            # Release the GIL between solver evaluations so concurrent API requests stay responsive.
+            time.sleep(0.005)
+        return float(hi)
+    except Exception:
+        pass
 
     try:
         return float(
@@ -221,17 +266,38 @@ def solve_noise_multiplier_fedavg(
         lo, hi = 0.3, 50.0
         for _ in range(40):
             mid = 0.5 * (lo + hi)
-            budget = PRVBudget(sample_rate, mid, accountant=accountant)
-            for _ in range(num_rounds):
-                budget.step()
-            eps = budget.epsilon(target_delta)
+            eps = _eval_epsilon(mid)
             if eps > target_epsilon:
                 lo = mid
             else:
                 hi = mid
+            time.sleep(0.005)
         if hi >= 50.0 - 1e-6:
             raise ValueError(
                 f"Cannot achieve (eps={target_epsilon}, delta={target_delta}) in "
                 f"{num_rounds} rounds at sample_rate={sample_rate}: {exc}"
             )
         return float(hi)
+
+
+def solve_noise_multiplier_fedavg(
+    target_epsilon: float,
+    target_delta: float,
+    sample_rate: float,
+    num_rounds: int,
+    accountant: str = "prv",
+) -> float:
+    """
+    Solve the per-round noise multiplier for DP-FedAvg to hit (target_epsilon,
+    target_delta) after ``num_rounds`` rounds at the given client sample rate.
+
+    Uses a tight Gaussian-estimate bracket (with bounded PRV/RDP refinement and
+    process-wide LRU memoization) and falls back to Opacus's solver if needed.
+    """
+    return _solve_noise_multiplier_cached(
+        float(target_epsilon),
+        float(target_delta),
+        float(sample_rate),
+        max(1, int(num_rounds)),
+        str(accountant),
+    )

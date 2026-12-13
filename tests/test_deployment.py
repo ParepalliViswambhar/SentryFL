@@ -52,12 +52,28 @@ def test_compose_defines_all_services_and_health_checks():
         "nginx",
     }
     assert all("healthcheck" in service for service in services.values())
+    assert all(service.get("init") is True for service in services.values())
     assert config["networks"]["sentryfl"]["driver"] == "bridge"
     assert {volume for volume in config["volumes"]} == {
         "postgres-data",
         "redis-data",
         "nginx-certs",
+        "hf-cache",
+        "runtime-state",
     }
+
+
+def test_compose_caps_runtime_threads_and_avoids_npm_wrapper():
+    config = compose_config()
+    py_env = config["services"]["python-backend"]["environment"]
+    assert py_env["MALLOC_ARENA_MAX"] == "2"
+    assert py_env["OMP_NUM_THREADS"] == "2"
+    assert py_env["TORCH_NUM_THREADS"] == "2"
+    assert py_env["SENTRYFL_MAX_LOADED_TRAINERS"] == "2"
+
+    api_dockerfile = (ROOT / "api-server" / "Dockerfile").read_text(encoding="utf-8")
+    assert 'CMD ["node", "src/index.js"]' in api_dockerfile
+    assert 'CMD ["npm", "start"]' not in api_dockerfile
 
 
 def test_compose_wires_internal_services_and_gateway_routes():

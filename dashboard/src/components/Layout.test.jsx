@@ -49,15 +49,13 @@ describe('Layout Component', () => {
     localStorage.clear();
   });
 
-  it('renders navigation sidebar with correct links', () => {
+  it('renders navigation sidebar with simplified admin links', () => {
     renderLayout();
-    // The permanent and the keepMounted temporary drawer both render the nav,
-    // so each label appears more than once — assert presence, not uniqueness.
-    expect(screen.getAllByText('Overview').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('New Experiment').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Experiments').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Comparison').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Settings').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Global Models').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('MIA Reports').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Client Feedback').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Federated monitor')).not.toBeInTheDocument();
+    expect(screen.queryByText('Comparison')).not.toBeInTheDocument();
   });
 
   it('renders header with app title', () => {
@@ -65,7 +63,7 @@ describe('Layout Component', () => {
 
     // "SentryFL" brand shows in both drawers; the AppBar shows the page title.
     expect(screen.getAllByText('SentryFL').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Overview').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Global Models').length).toBeGreaterThan(0);
   });
 
   it('renders user menu button', () => {

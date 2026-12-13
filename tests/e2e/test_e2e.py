@@ -65,6 +65,38 @@ def http(method, path, body=None, token=None, timeout=60, raw=False):
         raise RuntimeError(f"HTTP {e.code} from {url}: {err_body}")
 
 
+def http_multipart(path, fields, file_field_name, filename, file_bytes, token=None, timeout=180):
+    import uuid as _uuid
+    boundary = f"----SentryFLE2E{_uuid.uuid4().hex}"
+    chunks = []
+    for k, v in fields.items():
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    chunks.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field_name}\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(chunks)
+    url = f"{API}{path}"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_body = resp.read()
+            return (json.loads(raw_body) if raw_body else {}), resp.status
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {e.code} from {url}: {err_body}")
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -207,7 +239,7 @@ def run_e2e() -> bool:
                     log(FAIL, f"Unexpected error on {endpoint}: {e}")
 
         try:
-            http(
+            c_exp_resp, _ = http(
                 "POST",
                 "/experiments",
                 {
@@ -215,7 +247,7 @@ def run_e2e() -> bool:
                     "dataset": "SMD",
                     "model_type": "autoencoder",
                     "num_clients": 2,
-                    "num_rounds": 2,
+                    "num_rounds": 3,
                     "clients_per_round": 1,
                     "epsilon": 1.0,
                     "delta": 1e-5,
@@ -225,13 +257,20 @@ def run_e2e() -> bool:
                     "federation_mode": "remote",
                 },
                 token=client1_token,
+                timeout=60,
             )
-            log(FAIL, "Client was able to create a remote experiment (should be 403!)")
-        except RuntimeError as e:
-            if "403" in str(e):
-                log(PASS, "Client blocked from creating remote federated experiment (403 Forbidden)")
+            c_exp_id = c_exp_resp.get("experiment_id")
+            if c_exp_id:
+                log(PASS, f"Client created remote federated experiment ({c_exp_id[:8]}...)")
+                if admin_token:
+                    try:
+                        http("DELETE", f"/experiments/{c_exp_id}", token=admin_token, timeout=30)
+                    except Exception:
+                        pass
             else:
-                log(FAIL, f"Unexpected status when client attempted remote experiment creation: {e}")
+                log(FAIL, f"Client remote experiment creation returned no ID: {c_exp_resp}")
+        except Exception as e:
+            log(FAIL, f"Client remote experiment creation failed: {e}")
 
     if admin_token:
         try:
@@ -421,6 +460,7 @@ def run_e2e() -> bool:
                 log(FAIL, f"Script --mode auto failed (rc={res_auto.returncode})", res_auto.stdout + "\n" + res_auto.stderr)
 
             # 8d. Download Round 1 global model & confirm weights genuinely changed via FedAvg
+            model_r1_bytes = None
             try:
                 model_r1_bytes, _ = http("GET", f"/experiments/{experiment_id}/model", token=client2_token, timeout=120, raw=True)
                 if sha256_bytes(model_r1_bytes) != sha256_bytes(model_r0_bytes):
@@ -430,26 +470,45 @@ def run_e2e() -> bool:
             except Exception as e:
                 log(FAIL, f"Download Round 1 model: {e}")
 
-            # 8e. Client 2 uploads update via HTTP endpoint (simulating web UI upload of local .pt -> Round 2)
-            if client2_token and update_local_path.exists():
+            # 8e. Client 2 trains from Round 1 weights and uploads via multipart FormData (UI upload flow -> Round 2)
+            if client2_token and model_r1_bytes:
                 try:
-                    b64_c2 = base64.b64encode(update_local_path.read_bytes()).decode("ascii")
-                    last_update_b64 = b64_c2
-                    up_resp, _ = http(
-                        "POST",
+                    model_r1_path = tmp / "global_r1.pt"
+                    model_r1_path.write_bytes(model_r1_bytes)
+                    c2_update_path = tmp / "c2_r1_update.pt"
+                    ft2_cmd = [
+                        sys.executable, str(script_path),
+                        "--mode", "finetune",
+                        "--model", str(model_r1_path),
+                        "--data", str(csv_path),
+                        "--epochs", "1",
+                        "--no-upload",
+                        "--out", str(c2_update_path),
+                    ]
+                    res_ft2 = subprocess.run(ft2_cmd, cwd=tmp, capture_output=True, text=True, timeout=180)
+                    if res_ft2.returncode != 0 or not c2_update_path.exists():
+                        raise RuntimeError(f"Client 2 local finetune failed (rc={res_ft2.returncode}): {res_ft2.stderr or res_ft2.stdout}")
+
+                    c2_bytes = c2_update_path.read_bytes()
+                    last_update_b64 = base64.b64encode(c2_bytes).decode("ascii")
+                    t_up0 = time.monotonic()
+                    up_resp, _ = http_multipart(
                         f"/experiments/{experiment_id}/model/upload",
-                        {
+                        fields={
                             "client_id": client2_username,
-                            "num_samples": 140,
-                            "update_base64": b64_c2,
-                            "metrics": {"final_loss": 0.1234, "epochs": 1},
-                            "auto_aggregate": True,
+                            "num_samples": "140",
+                            "share_metrics": "false",
+                            "auto_aggregate": "true",
                         },
+                        file_field_name="file",
+                        filename="c2_r1_update.pt",
+                        file_bytes=c2_bytes,
                         token=client2_token,
-                        timeout=120,
+                        timeout=60,
                     )
+                    up_secs = time.monotonic() - t_up0
                     if up_resp.get("accepted") and (up_resp.get("round") or up_resp.get("current_round", 0)) >= 2:
-                        log(PASS, f"Client 2 browser-style upload aggregated -> Round {up_resp.get('round') or up_resp.get('current_round')}")
+                        log(PASS, f"Client 2 multipart UI-style upload aggregated -> Round {up_resp.get('round') or up_resp.get('current_round')} ({up_secs:.2f}s)")
                     else:
                         log(FAIL, f"Client 2 upload did not advance round: {up_resp}")
                 except Exception as e:
@@ -493,6 +552,11 @@ def run_e2e() -> bool:
                 log(PASS, f"Admin federated ledger tracks both clients ({sorted(admin_ledger_cids)})")
             else:
                 log(FAIL, f"Admin client ledger missing expected clients: {admin_ledger_entries}")
+            c1_entries = [item for item in admin_ledger_entries if isinstance(item, dict) and item.get("client_id") == client1_username]
+            if c1_entries and c1_entries[-1].get("stats_hidden") is True and c1_entries[-1].get("loss") is None:
+                log(PASS, "Admin cannot inspect Client 1 training loss/accuracy when weights-only mode is used")
+            else:
+                log(FAIL, f"Expected hidden training stats for Client 1, got: {c1_entries}")
         except Exception as e:
             log(FAIL, f"Admin federated-status: {e}")
 
@@ -654,6 +718,56 @@ def run_e2e() -> bool:
                 log(FAIL, f"Unexpected or unmeasured MIA report payload: {report}")
         except Exception as e:
             log(FAIL, f"Client download MIA report: {e}")
+
+    # ============================================================
+    # 12b. Client Model Feedback & Admin Global Model Revert
+    # ============================================================
+    print("\n-- 12b. Client Feedback & Admin Model Revert -----------------")
+    if client1_token and admin_token and experiment_id:
+        try:
+            fb_res, _ = http(
+                "POST",
+                "/feedback",
+                {
+                    "experiment_id": experiment_id,
+                    "round_number": 2,
+                    "sentiment": "recommend_revert",
+                    "rating": 2,
+                    "comment": "E2E Round 2 model feedback requesting revert to Round 1",
+                },
+                token=client1_token,
+            )
+            fb_id = fb_res.get("feedback", {}).get("feedback_id")
+            if fb_id:
+                log(PASS, f"Client submitted model feedback ({fb_id[:8]}...)")
+            else:
+                log(FAIL, f"Feedback creation returned unexpected payload: {fb_res}")
+
+            admin_fbs, _ = http("GET", f"/feedback?experiment_id={experiment_id}", token=admin_token)
+            if any(item.get("feedback_id") == fb_id for item in admin_fbs.get("feedback", [])):
+                log(PASS, "Admin can inspect client model feedback")
+            else:
+                log(FAIL, f"Admin feedback list missing {fb_id}: {admin_fbs}")
+
+            rev_res, _ = http(
+                "POST",
+                f"/experiments/{experiment_id}/revert",
+                {"target_round": 1, "reason": "E2E rollback verification"},
+                token=admin_token,
+                timeout=120,
+            )
+            if rev_res.get("reverted") and rev_res.get("current_round") == 1:
+                log(PASS, "Admin reverted global model back to Round 1")
+            else:
+                log(FAIL, f"Unexpected revert response: {rev_res}")
+
+            vers_res, _ = http("GET", f"/experiments/{experiment_id}/versions", token=admin_token)
+            if vers_res.get("current_round") == 1 and len(vers_res.get("revert_history", [])) >= 1:
+                log(PASS, "Model versions and revert audit history verified at Round 1")
+            else:
+                log(FAIL, f"Unexpected versions payload after revert: {vers_res}")
+        except Exception as e:
+            log(FAIL, f"Client feedback / Admin revert flow: {e}")
 
     # ============================================================
     # 13. Audit Trail Verification

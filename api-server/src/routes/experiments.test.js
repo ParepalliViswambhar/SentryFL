@@ -1787,4 +1787,166 @@ describe('Experiment Management API', () => {
       expect(response.body).toEqual(reportData);
     });
   });
+
+  describe('GET /api/experiments/:id/model', () => {
+    test('should stream global model artifact from Python backend', async () => {
+      const { Readable } = require('stream');
+      const experimentId = '123e4567-e89b-12d3-a456-426614174200';
+      const payload = Buffer.from('streamed-pt-weights');
+
+      axiosMock.onGet(`/train/${experimentId}/status`).reply(200, {
+        status: 'running',
+        userId: 'test-user-123',
+      });
+      axiosMock.onGet(`/api/train/${experimentId}/model`).reply(() => [
+        200,
+        Readable.from([payload.subarray(0, 8), payload.subarray(8)]),
+        { 'content-length': String(payload.length) },
+      ]);
+
+      const response = await request(app)
+        .get(`/api/experiments/${experimentId}/model`)
+        .set('Authorization', `Bearer ${testToken}`)
+        .expect(200);
+
+      expect(response.headers['content-disposition']).toContain(`${experimentId}-global-model.pt`);
+      expect(Buffer.compare(response.body, payload)).toBe(0);
+    });
+
+    test('should map 409 from Python backend when global model is not ready', async () => {
+      const experimentId = '123e4567-e89b-12d3-a456-426614174201';
+
+      axiosMock.onGet(`/train/${experimentId}/status`).reply(200, {
+        status: 'pending',
+        userId: 'test-user-123',
+      });
+      axiosMock.onGet(`/api/train/${experimentId}/model`).reply(409, {
+        detail: 'Global model initializing',
+      });
+
+      await request(app)
+        .get(`/api/experiments/${experimentId}/model`)
+        .set('Authorization', `Bearer ${testToken}`)
+        .expect(409);
+    });
+  });
+
+  describe('POST /api/experiments/:id/model/upload', () => {
+    test('should surface 409 detail message when experiment is completed or paused', async () => {
+      const experimentId = '123e4567-e89b-12d3-a456-426614174202';
+      const detailMessage = "Experiment is currently 'completed' and not accepting model updates";
+
+      axiosMock.onGet(`/train/${experimentId}/status`).reply(200, {
+        status: 'completed',
+        userId: 'test-user-123',
+      });
+      axiosMock.onPost(`/api/train/${experimentId}/model/upload`).reply(409, {
+        detail: detailMessage,
+      });
+
+      const response = await request(app)
+        .post(`/api/experiments/${experimentId}/model/upload`)
+        .set('Authorization', `Bearer ${testToken}`)
+        .send({
+          client_id: 'client1',
+          num_samples: 10,
+          update_base64: Buffer.from('weights').toString('base64'),
+          auto_aggregate: true,
+        })
+        .expect(409);
+
+      expect(response.body.message).toBe(detailMessage);
+    });
+
+    test('should strip loss and accuracy metrics when share_metrics is false', async () => {
+      const experimentId = '123e4567-e89b-12d3-a456-426614174204';
+      axiosMock.onGet(`/train/${experimentId}/status`).reply(200, {
+        status: 'running',
+        userId: 'test-user-123',
+        federation_mode: 'remote',
+      });
+      let forwardedPayload = null;
+      axiosMock.onPost(`/api/train/${experimentId}/model/upload`).reply((cfg) => {
+        forwardedPayload = JSON.parse(cfg.data);
+        return [200, { accepted: true, status: 'aggregated', round: 1 }];
+      });
+
+      await request(app)
+        .post(`/api/experiments/${experimentId}/model/upload`)
+        .set('Authorization', `Bearer ${testToken}`)
+        .send({
+          client_id: 'client1',
+          num_samples: 50,
+          update_base64: Buffer.from('weights').toString('base64'),
+          share_metrics: false,
+          metrics: { loss: 0.42, local_accuracy: 0.91 },
+        })
+        .expect(200);
+
+      expect(forwardedPayload.share_metrics).toBe(false);
+      expect(forwardedPayload.metrics.stats_hidden).toBe(true);
+      expect(forwardedPayload.metrics.loss).toBeUndefined();
+      expect(forwardedPayload.metrics.local_accuracy).toBeUndefined();
+    });
+  });
+
+  describe('POST /api/experiments/:id/clients/update', () => {
+    test('should surface 409 detail message when experiment is not accepting client updates', async () => {
+      const experimentId = '123e4567-e89b-12d3-a456-426614174203';
+      const detailMessage = "Experiment is currently 'paused' and not accepting model updates";
+
+      axiosMock.onGet(`/train/${experimentId}/status`).reply(200, {
+        status: 'paused',
+        userId: 'test-user-123',
+      });
+      axiosMock.onPost(`/api/train/${experimentId}/clients/update`).reply(409, {
+        detail: detailMessage,
+      });
+
+      const response = await request(app)
+        .post(`/api/experiments/${experimentId}/clients/update`)
+        .set('Authorization', `Bearer ${testToken}`)
+        .send({
+          client_id: 'client1',
+          num_samples: 10,
+        })
+        .expect(409);
+
+      expect(response.body.message).toBe(detailMessage);
+    });
+  });
+
+  describe('POST /api/experiments/:id/revert & GET /versions', () => {
+    test('should allow admin to revert a global model and block non-admin clients', async () => {
+      const experimentId = '123e4567-e89b-12d3-a456-426614174205';
+      const adminToken = jwt.sign(
+        { userId: 'admin-1', username: 'admin', role: 'admin' },
+        process.env.JWT_SECRET || 'your-secret-key-change-in-production',
+        { expiresIn: '24h' }
+      );
+
+      await request(app)
+        .post(`/api/experiments/${experimentId}/revert`)
+        .set('Authorization', `Bearer ${testToken}`)
+        .send({ target_round: 1 })
+        .expect(403);
+
+      axiosMock.onPost(`/api/train/${experimentId}/revert`).reply(200, {
+        experiment_id: experimentId,
+        reverted: true,
+        from_round: 2,
+        current_round: 1,
+        status: 'running',
+      });
+
+      const revRes = await request(app)
+        .post(`/api/experiments/${experimentId}/revert`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ target_round: 1, reason: 'Bad round 2' })
+        .expect(200);
+
+      expect(revRes.body.reverted).toBe(true);
+      expect(revRes.body.current_round).toBe(1);
+    });
+  });
 });

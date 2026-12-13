@@ -23,7 +23,9 @@ const {
   saveMetricRecord,
   getMetricRecords,
   deleteExperimentMetrics,
+  deleteExperimentMetricsAfterRound,
 } = require('../services/metricsPersistenceService');
+const feedbackService = require('../services/feedbackService');
 const {
   experimentConfigSchema,
   experimentIdSchema,
@@ -59,7 +61,7 @@ async function resolveExperimentForAuth(id) {
   try {
     const response = await axiosClient.get(`/train/${id}/status`);
     experiment = { experiment_id: id, ...response.data };
-    experimentCache.set(cacheKey, experiment, 0);
+    experimentCache.set(cacheKey, experiment, 300);
     return { experiment, fromPython: true };
   } catch (error) {
     if (error.response && error.response.status === 404) {
@@ -249,13 +251,6 @@ router.post(
     const config = req.body;
     const user = req.user;
 
-    if (config.federation_mode === 'remote' && !isTestEnv() && user.role !== 'admin') {
-      throw new AppError(
-        'Access denied: Only administrators can create collaborative remote experiments',
-        403
-      );
-    }
-
     // Generate unique experiment ID
     const experimentId = uuidv4();
 
@@ -298,8 +293,8 @@ router.post(
 
       await saveExperiment(experimentData);
 
-      // Cache experiment data (individual experiment cache with no expiration)
-      experimentCache.set(`experiment:${backendExperimentId}`, experimentData, 0);
+      // Cache experiment data with finite TTL so memory stays bounded
+      experimentCache.set(`experiment:${backendExperimentId}`, experimentData, 300);
 
       // Invalidate all list caches since we added a new experiment
       invalidateExperimentListAndMetricCaches();
@@ -400,35 +395,46 @@ router.get(
           ? runtimeExperiments
           : runtimeExperiments.filter((exp) => exp.userId === user.userId);
 
+        const persistedById = new Map();
         const mergedById = new Map();
         for (const persisted of persistedExperiments) {
+          persistedById.set(persisted.experiment_id, persisted);
           mergedById.set(persisted.experiment_id, persisted);
         }
+        const changedOrNew = [];
         for (const runtime of ownedRuntime) {
           const persisted = mergedById.get(runtime.experiment_id);
           if (!persisted) {
             mergedById.set(runtime.experiment_id, runtime);
+            if (runtime.userId) changedOrNew.push(runtime);
           } else {
-            mergedById.set(runtime.experiment_id, {
+            const merged = {
               ...persisted,
               ...runtime,
               config: runtime.config || persisted.config,
               userId: persisted.userId || runtime.userId,
               username: persisted.username || runtime.username,
               created_at: persisted.created_at || runtime.created_at,
-            });
+            };
+            mergedById.set(runtime.experiment_id, merged);
+            if (
+              merged.userId &&
+              (persisted.status !== merged.status ||
+                persisted.current_round !== merged.current_round ||
+                persisted.total_rounds !== merged.total_rounds ||
+                persisted.end_time !== merged.end_time ||
+                persisted.error !== merged.error)
+            ) {
+              changedOrNew.push(merged);
+            }
           }
         }
 
         experiments = Array.from(mergedById.values()).sort(
           (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
         );
-        if (!isTestEnv()) {
-          await Promise.all(
-            experiments
-              .filter((experiment) => experiment.userId)
-              .map((experiment) => saveExperiment(experiment))
-          );
+        if (!isTestEnv() && changedOrNew.length > 0) {
+          await Promise.all(changedOrNew.map((experiment) => saveExperiment(experiment)));
         }
       } catch (error) {
         console.warn('Runtime experiment refresh unavailable; returning persisted snapshots:', error.message);
@@ -439,7 +445,7 @@ router.get(
       // Update cache for each experiment
       experiments.forEach((exp) => {
         if (exp.experiment_id) {
-          experimentCache.set(`experiment:${exp.experiment_id}`, exp, 0);
+          experimentCache.set(`experiment:${exp.experiment_id}`, exp, 300);
         }
       });
 
@@ -468,6 +474,7 @@ const sanitizeFederatedExperiment = (exp) => {
   const cfg = exp.config || {};
   return {
     experiment_id: exp.experiment_id,
+    experiment_name: cfg.experiment_name || exp.experiment_name,
     status: exp.status,
     current_round: exp.current_round ?? 0,
     total_rounds: exp.total_rounds ?? cfg.num_rounds ?? 0,
@@ -604,8 +611,8 @@ router.get(
           timestamp: new Date().toISOString(),
         };
 
-        // Cache the experiment data (no expiration for individual experiments)
-        experimentCache.set(cacheKey, cachedData, 0);
+        // Cache the experiment data with bounded TTL
+        experimentCache.set(cacheKey, cachedData, 300);
         await saveExperiment(cachedData);
       } catch (error) {
         // Handle 404 from Python backend
@@ -759,12 +766,13 @@ router.delete(
         }
       }
 
-      // Invalidate cache for this experiment and list cache
+      // Invalidate cache and WebSocket event buffer for this experiment
       experimentCache.del(`experiment:${id}`);
       await deletePersistedExperiment(id);
       await deleteExperimentMetrics(id);
       experimentCache.del('experiments:list');
       invalidateExperimentListAndMetricCaches(id);
+      req.app?.locals?.wsServer?.clearEventBuffer?.(id);
 
       // Log experiment deletion to audit trail (Requirement 38.10)
       await logAction({
@@ -1336,7 +1344,7 @@ router.get(
 
     try {
       const response = await axiosClient.get(`/api/train/${id}/model`, {
-        responseType: 'arraybuffer',
+        responseType: 'stream',
         headers: { Accept: 'application/octet-stream' },
         timeout: 180000,
         maxContentLength: Infinity,
@@ -1344,14 +1352,73 @@ router.get(
       });
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Disposition', `attachment; filename="${id}-global-model.pt"`);
-      res.setHeader('Content-Length', response.data.length);
+      const contentLength = response.headers?.['content-length'];
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
+      }
+      if (response.data && typeof response.data.pipe === 'function') {
+        await new Promise((resolve, reject) => {
+          const stream = response.data;
+          const cleanup = () => {
+            res.removeListener('close', onClientClose);
+          };
+          const onClientClose = () => {
+            if (!res.writableEnded && typeof stream.destroy === 'function') {
+              stream.destroy();
+            }
+            cleanup();
+            resolve();
+          };
+          res.once('close', onClientClose);
+          stream.once('error', (streamErr) => {
+            cleanup();
+            if (res.headersSent) {
+              res.destroy(streamErr);
+              resolve();
+            } else {
+              reject(streamErr);
+            }
+          });
+          res.once('finish', () => {
+            cleanup();
+            resolve();
+          });
+          stream.pipe(res);
+        });
+        return res;
+      }
+      if (response.data?.length != null) {
+        res.setHeader('Content-Length', response.data.length);
+      }
       return res.send(response.data);
     } catch (error) {
+      let streamDetail = null;
+      if (error.response?.data) {
+        if (typeof error.response.data.on === 'function') {
+          try {
+            const chunks = [];
+            for await (const chunk of error.response.data) {
+              chunks.push(Buffer.from(chunk));
+              if (Buffer.concat(chunks).length > 8192) break;
+            }
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            streamDetail = parsed?.detail || parsed?.message || null;
+          } catch {
+            // ignore non-JSON error stream
+          } finally {
+            if (typeof error.response.data.destroy === 'function') {
+              error.response.data.destroy();
+            }
+          }
+        } else if (typeof error.response.data === 'object') {
+          streamDetail = error.response.data.detail || error.response.data.message || null;
+        }
+      }
       if (error.response?.status === 404) {
         throw new AppError('Experiment or global model not found', 404, { experiment_id: id });
       }
       if (error.response?.status === 409) {
-        throw new AppError('Global model is not available yet', 409, { experiment_id: id });
+        throw new AppError(streamDetail || 'Global model is not available yet', 409, { experiment_id: id });
       }
       throw error;
     }
@@ -1432,7 +1499,7 @@ async function syncAggregatedRoundCacheAndDb({ id, round, totalRounds, experimen
         ...(resolvedEndTime ? { end_time: resolvedEndTime } : {}),
         updated_at: new Date().toISOString(),
       },
-      0
+      300
     );
   }
   invalidateExperimentListAndMetricCaches(id);
@@ -1451,9 +1518,49 @@ async function syncAggregatedRoundCacheAndDb({ id, round, totalRounds, experimen
   }
 }
 
+function redactHiddenStatsRecord(rec = {}) {
+  const hiddenKeys = ['loss', 'global_loss', 'accuracy', 'global_accuracy', 'local_accuracy', 'val_f1', 'val_auc'];
+  const cleanClient = (c = {}) => {
+    const isHidden = Boolean(c.stats_hidden) || c.loss == null;
+    if (!isHidden) return c;
+    const copy = { ...c, stats_hidden: true };
+    hiddenKeys.forEach((k) => delete copy[k]);
+    return copy;
+  };
+  const next = { ...rec };
+  if (Array.isArray(rec.client_metrics)) {
+    next.client_metrics = rec.client_metrics.map(cleanClient);
+  }
+  if (Array.isArray(rec.client_ledger)) {
+    next.client_ledger = rec.client_ledger.map(cleanClient);
+  }
+  const roundHidden = Boolean(rec.stats_hidden) || (rec.loss == null && rec.global_loss == null);
+  if (roundHidden) {
+    next.stats_hidden = true;
+    hiddenKeys.forEach((k) => delete next[k]);
+    if (next.client_loss && typeof next.client_loss === 'object') {
+      const visibleMap = {};
+      Object.entries(next.client_loss).forEach(([cid, val]) => {
+        if (val != null) visibleMap[cid] = val;
+      });
+      next.client_loss = visibleMap;
+    }
+  }
+  return next;
+}
+
+function redactHiddenTrainingMetrics(training = []) {
+  return (training || []).map((entry) => {
+    if (Array.isArray(entry?.data)) {
+      return { ...entry, data: entry.data.map(redactHiddenStatsRecord) };
+    }
+    return redactHiddenStatsRecord(entry);
+  });
+}
+
 function sanitizeMetricsForClient(username, training, communication) {
   const ownId = username;
-  const filteredTraining = (training || []).map((entry) => {
+  const filteredTraining = redactHiddenTrainingMetrics(training).map((entry) => {
     const stripRecord = (rec = {}) => {
       const ownMetrics = Array.isArray(rec.client_metrics)
         ? rec.client_metrics.filter((c) => c.client_id === ownId)
@@ -1519,6 +1626,8 @@ router.get(
 
       if (user.role !== 'admin') {
         ({ training, communication } = sanitizeMetricsForClient(user.username, training, communication));
+      } else {
+        training = redactHiddenTrainingMetrics(training);
       }
 
       return res.status(200).json({
@@ -1549,6 +1658,8 @@ router.get(
           let communication = commDb.metrics || [];
           if (user.role !== 'admin') {
             ({ training, communication } = sanitizeMetricsForClient(user.username, training, communication));
+          } else {
+            training = redactHiddenTrainingMetrics(training);
           }
           return res.status(200).json({
             experiment_id: id,
@@ -1603,11 +1714,17 @@ router.post(
       let response;
       const contentType = req.headers['content-type'] || '';
       if (contentType.includes('multipart/form-data')) {
+        const multipartHeaders = {
+          'Content-Type': contentType,
+          'X-Client-Id': req.headers['x-client-id'] || user?.username || 'client_remote',
+        };
+        if (req.headers['x-share-metrics'] != null) {
+          multipartHeaders['X-Share-Metrics'] = String(req.headers['x-share-metrics']);
+        } else if (req.query?.share_metrics != null) {
+          multipartHeaders['X-Share-Metrics'] = String(req.query.share_metrics);
+        }
         response = await axiosClient.post(`/api/train/${id}/model/upload`, req, {
-          headers: {
-            'Content-Type': contentType,
-            'X-Client-Id': req.headers['x-client-id'] || user?.username || 'client_remote',
-          },
+          headers: multipartHeaders,
           timeout: 180000,
           maxBodyLength: Infinity,
           maxContentLength: Infinity,
@@ -1618,6 +1735,9 @@ router.post(
             'Content-Type': 'application/octet-stream',
             'X-Client-Id': req.headers['x-client-id'] || user?.username || 'client_remote',
             'X-Num-Samples': req.headers['x-num-samples'] || '100',
+            ...(req.headers['x-share-metrics'] != null
+              ? { 'X-Share-Metrics': String(req.headers['x-share-metrics']) }
+              : {}),
           },
           timeout: 180000,
           maxBodyLength: Infinity,
@@ -1627,6 +1747,17 @@ router.post(
         const bodyPayload = req.body && typeof req.body === 'object' ? { ...req.body } : req.body;
         if (bodyPayload && typeof bodyPayload === 'object' && user?.role !== 'admin' && !bodyPayload.client_id) {
           bodyPayload.client_id = user.username;
+        }
+        if (bodyPayload && typeof bodyPayload === 'object') {
+          const shareFlag = bodyPayload.share_metrics ?? bodyPayload.metrics?.share_metrics;
+          if (shareFlag === false) {
+            bodyPayload.share_metrics = false;
+            const nextMetrics = { ...(bodyPayload.metrics || {}), share_metrics: false, stats_hidden: true };
+            ['loss', 'final_loss', 'local_accuracy', 'accuracy', 'val_f1', 'val_auc', 'calibrated_threshold'].forEach(
+              (k) => delete nextMetrics[k]
+            );
+            bodyPayload.metrics = nextMetrics;
+          }
         }
         response = await axiosClient.post(`/api/train/${id}/model/upload`, bodyPayload, {
           timeout: 180000,
@@ -1651,6 +1782,13 @@ router.post(
     } catch (error) {
       if (error.response?.status === 404) {
         throw new AppError('Experiment not found', 404, { experiment_id: id });
+      }
+      if (error.response?.status === 409) {
+        throw new AppError(
+          error.response.data?.detail || 'Experiment is not currently accepting model updates',
+          409,
+          { experiment_id: id }
+        );
       }
       if (error.response?.status === 422) {
         throw new AppError(error.response.data?.detail || 'Update rejected by aggregation server', 422);
@@ -1688,6 +1826,13 @@ router.post(
     } catch (error) {
       if (error.response?.status === 404) {
         throw new AppError('Experiment not found', 404, { experiment_id: id });
+      }
+      if (error.response?.status === 409) {
+        throw new AppError(
+          error.response.data?.detail || 'Experiment is not currently accepting client updates',
+          409,
+          { experiment_id: id }
+        );
       }
       if (error.response?.status === 422) {
         throw new AppError(error.response.data?.detail || 'Update rejected', 422);
@@ -1743,6 +1888,170 @@ router.post(
     } catch (error) {
       if (error.response?.status === 404) {
         throw new AppError('Experiment not found', 404, { experiment_id: id });
+      }
+      throw error;
+    }
+  })
+);
+
+/**
+ * GET /api/experiments/:id/versions
+ * List saved round model snapshots, contributors, and revert history.
+ */
+router.get(
+  '/:id/versions',
+  authenticate,
+  validateParams(experimentIdSchema),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const user = req.user;
+    let experiment = experimentCache.get(`experiment:${id}`);
+    if (!experiment && !isTestEnv()) {
+      experiment = await getPersistedExperiment(id);
+    }
+
+    try {
+      const response = await axiosClient.get(`/train/${id}/versions`);
+      const data = response.data || {};
+      const mergedExp = experiment ? { ...experiment, ...data, experiment_id: id } : { ...data, experiment_id: id };
+      if (!isRemoteFederatedExperiment(mergedExp) && !hasExperimentAccess(user, mergedExp)) {
+        throw new AppError('Access denied: You do not have permission to view this model', 403, {
+          experiment_id: id,
+        });
+      }
+
+      const scrubContributor = (c = {}) => {
+        const isHidden = Boolean(c.stats_hidden) || c.loss == null;
+        if (!isHidden) return c;
+        const copy = { ...c, stats_hidden: true };
+        delete copy.loss;
+        delete copy.accuracy;
+        delete copy.local_accuracy;
+        return copy;
+      };
+
+      const contributors = (data.contributors || [])
+        .filter((c) => user.role === 'admin' || c.client_id === user.username)
+        .map(scrubContributor);
+      const versions = (data.versions || []).map((v) => ({
+        ...v,
+        contributors: (v.contributors || [])
+          .filter((c) => user.role === 'admin' || c.client_id === user.username)
+          .map(scrubContributor),
+      }));
+
+      return res.status(200).json({
+        ...data,
+        contributors,
+        versions,
+      });
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      if (error.response?.status === 404) {
+        throw new AppError('Experiment not found', 404, { experiment_id: id });
+      }
+      throw error;
+    }
+  })
+);
+
+/**
+ * POST /api/experiments/:id/revert
+ * Admin reverts the active global model back to a saved earlier round snapshot.
+ */
+router.post(
+  '/:id/revert',
+  authenticate,
+  requireAdmin,
+  validateParams(experimentIdSchema),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const user = req.user;
+    const { target_round, reason } = req.body || {};
+    const targetRound = Number(target_round);
+
+    if (!Number.isInteger(targetRound) || targetRound < 0) {
+      throw new AppError('target_round must be a non-negative integer', 400, { target_round });
+    }
+
+    try {
+      const response = await axiosClient.post(
+        `/api/train/${id}/revert`,
+        {
+          target_round: targetRound,
+          reason: typeof reason === 'string' ? reason.trim() : '',
+          admin_username: user.username,
+        },
+        { timeout: 120000 }
+      );
+
+      const cacheKey = `experiment:${id}`;
+      const existing = experimentCache.get(cacheKey);
+      if (existing) {
+        experimentCache.set(
+          cacheKey,
+          {
+            ...existing,
+            status: 'running',
+            current_round: targetRound,
+            end_time: null,
+            updated_at: new Date().toISOString(),
+          },
+          300
+        );
+      }
+      invalidateExperimentListAndMetricCaches(id);
+
+      if (!isTestEnv()) {
+        try {
+          await updatePersistedExperiment(id, {
+            status: 'running',
+            current_round: targetRound,
+            end_time: null,
+          });
+        } catch {
+          // ignore if experiment record not persisted in PostgreSQL
+        }
+        await deleteExperimentMetricsAfterRound(id, targetRound);
+        await feedbackService.markFeedbackReverted({
+          experimentId: id,
+          targetRound,
+          adminNote: typeof reason === 'string' && reason.trim() ? reason.trim() : `Reverted global model to Round ${targetRound}`,
+        });
+      }
+
+      const wsServer = req.app.locals.wsServer;
+      if (wsServer && typeof wsServer.broadcastExperimentStatusChange === 'function') {
+        wsServer.broadcastExperimentStatusChange(id, {
+          status: 'running',
+          currentRound: targetRound,
+          totalRounds: existing?.total_rounds ?? existing?.config?.num_rounds,
+          message: `Global model reverted to Round ${targetRound}`,
+        });
+      }
+
+      await logAction({
+        userId: user.userId,
+        username: user.username,
+        action: 'GLOBAL_MODEL_REVERTED',
+        resourceType: 'experiment',
+        resourceId: id,
+        metadata: {
+          from_round: response.data?.from_round,
+          target_round: targetRound,
+          reason: reason || '',
+        },
+        ipAddress: req.ip,
+        success: true,
+      });
+
+      return res.status(200).json(response.data);
+    } catch (error) {
+      if (error.response?.status === 404) {
+        throw new AppError('Experiment not found', 404, { experiment_id: id });
+      }
+      if (error.response?.status === 400) {
+        throw new AppError(error.response.data?.detail || 'Invalid revert round requested', 400);
       }
       throw error;
     }
@@ -1847,15 +2156,23 @@ router.post(
             updatedData.end_time = new Date().toISOString();
           }
           break;
-        case 'heartbeat':
+        case 'heartbeat': {
           // Keep the cached snapshot in step with the live pulse (round/target
           // and a last-seen stamp) without a Python round-trip. Never resurrect
           // a run that has already finished.
-          if (d.status && !TERMINAL.includes(updatedData.status)) updatedData.status = d.status;
+          const nextStatus =
+            d.status && !TERMINAL.includes(updatedData.status) ? d.status : updatedData.status;
+          const changed =
+            nextStatus !== updatedData.status ||
+            (d.currentRound != null && d.currentRound !== updatedData.current_round) ||
+            (d.totalRounds != null && d.totalRounds !== updatedData.total_rounds);
+          updatedData.status = nextStatus;
           if (d.currentRound != null) updatedData.current_round = d.currentRound;
           if (d.totalRounds != null) updatedData.total_rounds = d.totalRounds;
           updatedData.last_heartbeat = new Date().toISOString();
+          if (changed) updatedData._persistOnHeartbeat = true;
           break;
+        }
         case 'training_round_complete': {
           const round = d.round != null ? d.round : updateData.round_number;
           if (round != null) updatedData.current_round = round;
@@ -1872,14 +2189,18 @@ router.post(
           break;
       }
 
-      experimentCache.set(cacheKey, updatedData, 0);
-      await updatePersistedExperiment(experimentId, {
-        status: updatedData.status,
-        current_round: updatedData.current_round,
-        total_rounds: updatedData.total_rounds,
-        end_time: updatedData.end_time,
-        error: updatedData.error,
-      });
+      const persistHeartbeat = Boolean(updatedData._persistOnHeartbeat);
+      delete updatedData._persistOnHeartbeat;
+      experimentCache.set(cacheKey, updatedData, 300);
+      if (metricType !== 'heartbeat' || persistHeartbeat) {
+        await updatePersistedExperiment(experimentId, {
+          status: updatedData.status,
+          current_round: updatedData.current_round,
+          total_rounds: updatedData.total_rounds,
+          end_time: updatedData.end_time,
+          error: updatedData.error,
+        });
+      }
     }
 
     return res.status(200).json({

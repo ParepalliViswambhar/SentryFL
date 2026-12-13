@@ -7,6 +7,8 @@ RUN chmod +x /usr/local/bin/sentryfl-nginx-entrypoint
 
 EXPOSE 80 443
 
+STOPSIGNAL SIGTERM
+
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD wget --spider --quiet http://localhost/health || exit 1
 

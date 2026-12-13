@@ -82,6 +82,21 @@ const schemaStatements = [
   'CREATE INDEX IF NOT EXISTS audit_logs_timestamp_idx ON audit_logs (timestamp DESC)',
   'CREATE INDEX IF NOT EXISTS audit_logs_user_idx ON audit_logs (user_id)',
   'CREATE INDEX IF NOT EXISTS audit_logs_resource_idx ON audit_logs (resource_type, resource_id)',
+  `CREATE TABLE IF NOT EXISTS model_feedback (
+    feedback_id UUID PRIMARY KEY,
+    experiment_id VARCHAR(120) NOT NULL,
+    round_number INTEGER,
+    user_id VARCHAR(120) NOT NULL,
+    username VARCHAR(120) NOT NULL,
+    sentiment VARCHAR(40) NOT NULL DEFAULT 'needs_improvement' CHECK (sentiment IN ('working_well', 'needs_improvement', 'recommend_revert')),
+    rating INTEGER CHECK (rating >= 1 AND rating <= 5),
+    comment TEXT NOT NULL,
+    reverted BOOLEAN NOT NULL DEFAULT FALSE,
+    admin_note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  'CREATE INDEX IF NOT EXISTS model_feedback_exp_idx ON model_feedback (experiment_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS model_feedback_user_idx ON model_feedback (user_id, created_at DESC)',
 ];
 
 const createPool = () => {

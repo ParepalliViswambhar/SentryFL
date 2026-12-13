@@ -59,4 +59,22 @@ describe('GET /api/experiments/:id/client-script', () => {
     expect(res.text).toContain('--scaler');
     expect(res.text).toContain('load_local_dataset_with_meta');
   });
+
+  it('includes federated-status preflight check and clean HTTP 409 upload rejection handling', async () => {
+    const clientToken = makeToken('user-1', 'client1', 'user');
+    const res = await request(app)
+      .get(`/api/experiments/${EXP_UUID}/client-script`)
+      .set('Authorization', `Bearer ${clientToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('class HttpRequestError(RuntimeError):');
+    expect(res.text).toContain('/federated-status');
+    expect(res.text).toContain('[Stopped] Experiment {exp_id} is');
+    expect(res.text).toContain('[Upload Rejected - HTTP 409 Conflict]');
+    expect(res.text).toContain('default=5');
+    expect(res.text).toContain('--share-stats');
+    expect(res.text).toContain('--no-stats');
+    expect(res.text).toContain('clip_grad_norm_(trainable, grad_clip)');
+    expect(res.text).toContain('waiting until ready');
+  });
 });

@@ -49,6 +49,8 @@ import json
 import math
 import re
 import ssl
+import sys
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -72,6 +74,27 @@ def _ssl_context():
     return None
 
 
+class HttpRequestError(RuntimeError):
+    def __init__(self, status, url, detail, server_message=None):
+        self.status = status
+        self.url = url
+        self.detail = detail
+        self.server_message = server_message
+        super().__init__(f"HTTP {status} from {url}: {server_message or detail}")
+
+
+def _extract_error_message(detail):
+    try:
+        parsed = json.loads(detail)
+        if isinstance(parsed, dict):
+            msg = parsed.get("message") or parsed.get("detail") or parsed.get("error")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()
+    except Exception:
+        pass
+    return None
+
+
 def _http_json(method, url, token=None, body=None, timeout=180):
     headers = {"Accept": "application/json"}
     data = None
@@ -86,7 +109,7 @@ def _http_json(method, url, token=None, body=None, timeout=180):
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {err.code} from {url}: {detail}") from err
+        raise HttpRequestError(err.code, url, detail, _extract_error_message(detail)) from err
     except urllib.error.URLError as err:
         if isinstance(getattr(err, "reason", None), ssl.SSLError):
             raise RuntimeError(
@@ -95,23 +118,37 @@ def _http_json(method, url, token=None, body=None, timeout=180):
         raise
 
 
-def _http_bytes(url, token=None, timeout=180):
+def _http_bytes(url, token=None, timeout=180, wait_timeout=180):
     headers = {"Accept": "application/octet-stream"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-            return resp.read()
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {err.code} from {url}: {detail}") from err
-    except urllib.error.URLError as err:
-        if isinstance(getattr(err, "reason", None), ssl.SSLError):
-            raise RuntimeError(
-                f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
-            ) from err
-        raise
+    deadline = time.monotonic() + float(wait_timeout)
+    noticed_wait = False
+    while True:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")
+            msg = _extract_error_message(detail) or detail
+            if (
+                err.code == 409
+                and time.monotonic() < deadline
+                and ("initializing" in msg.lower() or "not available yet" in msg.lower())
+            ):
+                if not noticed_wait:
+                    print("[Wait] Global model is still initializing on the server; waiting until ready...")
+                    noticed_wait = True
+                time.sleep(3.0)
+                continue
+            raise HttpRequestError(err.code, url, detail, _extract_error_message(detail)) from err
+        except urllib.error.URLError as err:
+            if isinstance(getattr(err, "reason", None), ssl.SSLError):
+                raise RuntimeError(
+                    f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
+                ) from err
+            raise
 
 
 class StandalonePositionalEncoding(nn.Module):
@@ -518,19 +555,25 @@ def run_local_finetune(model, windows, client_id, epochs=15, batch_size=64, lr=0
 
     total_loss = 0.0
     batches = 0
+    grad_clip = float(dp_clip_norm) if dp_clip_norm > 0 else 1.0
     for epoch in range(1, epochs + 1):
         ep_loss = 0.0
         for bx, by in loader:
             optimizer.zero_grad()
             loss = criterion(model(bx), by)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
+            if dp_sigma > 0:
+                grad_noise_std = float(dp_sigma) * grad_clip
+                with torch.no_grad():
+                    for p in trainable:
+                        if p.grad is not None:
+                            p.grad.add_(torch.normal(mean=0.0, std=grad_noise_std, size=p.grad.shape, device=p.grad.device))
             optimizer.step()
             ep_loss += loss.item()
             batches += 1
         total_loss += ep_loss
-        if epoch in (1, max(1, epochs // 2), epochs) or epochs <= 5:
-            print(f"  Epoch {epoch}/{epochs} complete - Loss: {ep_loss / max(1, len(loader)):.4f}")
+        print(f"  Epoch {epoch}/{epochs} complete - Loss: {ep_loss / max(1, len(loader)):.4f}")
 
     final_loss = float(total_loss / max(1, batches))
 
@@ -606,15 +649,17 @@ def main():
     parser.add_argument("--model", default=None, help="Optional path to an already-downloaded global-model.pt")
     parser.add_argument("--scaler", default=None, help="Optional path to saved local scaler JSON")
     parser.add_argument("--mode", choices=["predict", "finetune", "auto", "mia"], default=None)
-    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--epochs", type=int, default=5, help="Local finetuning epochs per round (default: 5)")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=0.02)
     parser.add_argument("--train-scope", choices=["head", "all"], default="head", help="Train compact anomaly head (best DP robustness) or projection+head")
     parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (auto uses 1 for labeled rows or short <=32-row prediction files)")
     parser.add_argument("--threshold", type=float, default=None, help="Anomaly probability threshold (uses calibrated scaler threshold if saved, else 0.5)")
-    parser.add_argument("--dp-sigma", type=float, default=0.005, help="Client-side Gaussian DP noise std added to clipped deltas before upload")
-    parser.add_argument("--dp-clip", type=float, default=1.0, help="L2 clip norm for client weight update deltas")
+    parser.add_argument("--dp-sigma", type=float, default=0.005, help="Client-side DP-SGD Gaussian noise std added per step and before upload")
+    parser.add_argument("--dp-clip", type=float, default=1.0, help="DP-SGD gradient & delta L2 clip norm")
     parser.add_argument("--no-dp-noise", action="store_true", help="Disable client-side Gaussian noise before upload")
+    parser.add_argument("--share-stats", action="store_true", help="Share local loss/accuracy stats with the Admin dashboard")
+    parser.add_argument("--no-stats", action="store_true", help="Upload weights only without sharing loss/accuracy stats (default)")
     parser.add_argument("--no-upload", action="store_true", help="Save local update .pt without uploading yet")
     parser.add_argument("--out", default=None, help="Optional output path for update .pt (or predictions .json in predict mode)")
     parser.add_argument("--out-csv", default=None, help="Optional output path for predictions .csv")
@@ -665,6 +710,31 @@ def main():
             note = input("Optional note for admin: ").strip()
             print(json.dumps(_http_json("POST", f"{server_url}/api/mia-reports/request", token=token, body={"experiment_id": exp_id, "note": note}), indent=2))
         return
+
+    if mode in ("finetune", "auto") and not args.no_upload and token:
+        try:
+            exp_status_info = _http_json(
+                "GET",
+                f"{server_url}/api/experiments/{exp_id}/federated-status",
+                token=token,
+                timeout=30,
+            )
+        except Exception:
+            exp_status_info = None
+        if isinstance(exp_status_info, dict):
+            remote_status = str(exp_status_info.get("status") or "").lower()
+            cur_rnd = exp_status_info.get("current_round")
+            tot_rnd = exp_status_info.get("total_rounds")
+            rnd_note = f" (round {cur_rnd}/{tot_rnd})" if cur_rnd is not None and tot_rnd else ""
+            if remote_status in ("completed", "stopped", "failed", "paused"):
+                print(
+                    f"\\n[Stopped] Experiment {exp_id} is '{remote_status}'{rnd_note} and is not accepting model weight uploads.\\n"
+                    f"  - To run anomaly detection only with the global model, re-run with --mode predict\\n"
+                    f"  - To finetune locally without uploading, re-run with --no-upload\\n"
+                    f"  - To upload new federated updates, start a new active ('running') remote experiment first.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
     data_path = args.data
     if not data_path and getattr(args, "demo_data", False):
@@ -758,23 +828,66 @@ def main():
             scaler_path=str(default_scaler_path),
         )
         val_auc_s = f"{metrics['val_auc']:.3f}" if metrics.get("val_auc") is not None else "n/a"
-        print(f"[Finetune] Saved Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, local_acc={metrics['local_accuracy']:.2%}, val_auc={val_auc_s}, dp_sigma={effective_sigma})")
+        print(f"[Finetune] Saved DP-SGD Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, local_acc={metrics['local_accuracy']:.2%}, val_auc={val_auc_s}, dp_sigma={effective_sigma})")
         if args.no_upload or not token:
-            print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in the Client Workspace UI or rerun without --no-upload.")
+            print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in Old Experiments or rerun without --no-upload.")
             return
-        b64 = base64.b64encode(upd_file.read_bytes()).decode("ascii")
-        resp = _http_json(
-            "POST",
-            f"{server_url}/api/experiments/{exp_id}/model/upload",
-            token=token,
-            body={
+        if args.share_stats and not args.no_stats:
+            share_stats = True
+        elif args.no_stats:
+            share_stats = False
+        elif args.mode is None and sys.stdin.isatty():
+            ans = input("Share local loss/accuracy stats with Admin dashboard? [y/N]: ").strip().lower()
+            share_stats = ans in ("y", "yes")
+        else:
+            share_stats = False
+
+        if share_stats:
+            upload_metrics = {**metrics, "share_metrics": True}
+            upload_raw_bytes = upd_file.read_bytes()
+            print("[Upload] Sharing local stats with Admin dashboard (--share-stats).")
+        else:
+            upload_metrics = {
                 "client_id": username,
                 "num_samples": metrics["num_samples"],
-                "update_base64": b64,
-                "metrics": metrics,
-                "auto_aggregate": True,
-            },
-        )
+                "share_metrics": False,
+                "stats_hidden": True,
+            }
+            payload_obj = torch.load(upd_file, map_location="cpu", weights_only=False)
+            if isinstance(payload_obj, dict):
+                payload_obj["metrics"] = dict(upload_metrics)
+            buf = io.BytesIO()
+            torch.save(payload_obj, buf)
+            upload_raw_bytes = buf.getvalue()
+            print("[Upload] Uploading weights only — stats hidden from Client & Admin dashboards (--no-stats).")
+
+        b64 = base64.b64encode(upload_raw_bytes).decode("ascii")
+        try:
+            resp = _http_json(
+                "POST",
+                f"{server_url}/api/experiments/{exp_id}/model/upload",
+                token=token,
+                timeout=300,
+                body={
+                    "client_id": username,
+                    "num_samples": metrics["num_samples"],
+                    "update_base64": b64,
+                    "metrics": upload_metrics,
+                    "share_metrics": share_stats,
+                    "auto_aggregate": True,
+                },
+            )
+        except HttpRequestError as err:
+            if err.status == 409:
+                reason = err.server_message or err.detail
+                print(
+                    f"\\n[Upload Rejected - HTTP 409 Conflict] {reason}\\n"
+                    f"Your local finetuned weights remain saved at {upd_file}.\\n"
+                    f"Tip: Run with --mode predict or --no-upload, or target an active ('running') remote experiment.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            raise
         print(f"[Upload] Accepted! Server aggregated update -> Round {resp.get('round', resp.get('current_round'))} (status={resp.get('status')}).")
 
 

@@ -167,3 +167,34 @@ def test_remote_federation_updates_global_model_and_mia_report():
 
     # Cleanly stop the background remote waiter thread
     client.delete(f"/train/{exp_id}")
+
+
+def test_upload_update_stops_immediately_on_409(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    import sentryfl.client as client_mod
+
+    upd_file = tmp_path / "update.pt"
+    torch.save({"weights": {}, "num_samples": 12, "metrics": {"loss": 0.5}}, upd_file)
+
+    fake_resp = MagicMock()
+    fake_resp.status_code = 409
+    fake_resp.text = '{"error":"Error","message":"Experiment is currently \'completed\' and not accepting model updates"}'
+
+    post_calls = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(url)
+        return fake_resp
+
+    monkeypatch.setattr(client_mod.requests, "post", fake_post)
+    client = SentryFLClient(
+        server_url="http://localhost",
+        experiment_id="exp-409",
+        client_id="client1",
+        auth_token="tok",
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 409.*not accepting model updates"):
+        client.upload_update(update_path=upd_file)
+
+    assert len(post_calls) == 1

@@ -134,7 +134,7 @@ class QuantizationEngine:
         logger.info(f"Model prepared for quantization with backend: {torch.backends.quantized.engine}")
         return model_copy
 
-    def prepare_model_for_qat(self) -> nn.Module:
+    def prepare_model_for_qat(self, inplace: bool = False) -> nn.Module:
         """Prepare trainable layers for quantization-aware training.
 
         Transformer backbones can contain operators without PyTorch quantized
@@ -142,7 +142,7 @@ class QuantizationEngine:
         quantization remains active during client training and the converted
         global artifact is still INT8.
         """
-        model_copy = copy.deepcopy(self.fp32_model)
+        model_copy = self.fp32_model if inplace else copy.deepcopy(self.fp32_model)
         model_copy.to(self.device)
         model_copy.train()
 

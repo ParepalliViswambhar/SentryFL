@@ -31,9 +31,26 @@ const transformAxiosError = (error) => {
     let message = 'Python backend error';
     let details = null;
 
-    if (data && typeof data === 'object') {
-      message = data.error || data.message || message;
-      details = data.details || data.validation_errors || null;
+    if (Buffer.isBuffer(data)) {
+      const raw = data.toString('utf8');
+      try {
+        const parsed = JSON.parse(raw);
+        const detailMsg = typeof parsed?.detail === 'string' && parsed.detail ? parsed.detail : null;
+        message = parsed?.error || parsed?.message || detailMsg || raw || message;
+        details = parsed?.details || parsed?.validation_errors || null;
+      } catch {
+        if (raw) {
+          message = raw;
+        }
+      }
+    } else if (data && typeof data === 'object') {
+      const detailMsg = typeof data.detail === 'string' && data.detail ? data.detail : null;
+      message = data.error || data.message || detailMsg || message;
+      details =
+        data.details ||
+        data.validation_errors ||
+        (data.detail && typeof data.detail !== 'string' ? data.detail : null) ||
+        null;
     } else if (typeof data === 'string') {
       message = data;
     }

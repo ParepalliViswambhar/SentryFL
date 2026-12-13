@@ -1,22 +1,14 @@
 /**
  * App Component Integration Tests
  *
- * Tests for routing configuration and navigation.
- *
- * Redesign notes:
- * - The Layout renders its navigation in TWO drawers (a keepMounted temporary
- *   drawer and a permanent drawer), so every nav label and the brand text render
- *   more than once in jsdom. Assertions on those use getAllByText.
- * - MUI marks required fields with an asterisk, so the accessible label is
- *   "Username *" / "Password *"; queries use an anchored regex, not an exact string.
- * - Page headings were rebranded (e.g. "Overview" instead of "Dashboard"); tests
- *   assert on stable, page-unique body text that renders regardless of fetch state.
+ * Tests routing configuration for the simplified 3-tab Admin and 4-tab Client dashboards.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import App from './App';
+import apiClient from './api/client';
 
 const renderAt = (path) =>
   render(
@@ -25,13 +17,30 @@ const renderAt = (path) =>
     </MemoryRouter>
   );
 
-// Required MUI fields expose their label as "Username *"/"Password *".
+const makeJwt = (payload) => {
+  const encode = (obj) => btoa(JSON.stringify(obj)).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+  return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ exp: Math.floor(Date.now() / 1000) + 3600, ...payload })}.sig`;
+};
+
 const usernameField = () => screen.getByLabelText(/^username/i);
 const passwordField = () => screen.getByLabelText(/^password/i);
 
 describe('App Routing Integration', () => {
   beforeEach(() => {
     localStorage.clear();
+    vi.spyOn(apiClient, 'get').mockImplementation(async (url) => {
+      if (String(url).includes('/auth/me')) {
+        const tok = localStorage.getItem('authToken') || '';
+        const payload = tok.split('.')[1];
+        const decoded = payload ? JSON.parse(atob(payload)) : { userId: 'admin-1', username: 'admin', role: 'admin' };
+        return { data: { user: decoded } };
+      }
+      return { data: { experiments: [], requests: [], feedback: [], configs: [] } };
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('renders login page for unauthenticated users', () => {
@@ -41,172 +50,68 @@ describe('App Routing Integration', () => {
     expect(passwordField()).toBeInTheDocument();
   });
 
-  it('renders dashboard for authenticated users at root path', () => {
-    localStorage.setItem('authToken', 'test-token');
+  it('renders Admin 3-tab dashboard (Global Models, MIA Reports, Client Feedback)', async () => {
+    localStorage.setItem('authToken', makeJwt({ userId: 'admin-1', username: 'admin', role: 'admin' }));
     renderAt('/');
-    expect(screen.getByText('Live status of your federated learning runs')).toBeInTheDocument();
-    expect(screen.getByText('Active runs')).toBeInTheDocument();
-  });
-  it('renders new experiment page at /experiments/new', () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/experiments/new');
-    expect(screen.getByText('Create New Experiment')).toBeInTheDocument();
-  });
-
-  it('renders experiment list page at /experiments', () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/experiments');
-    // The count subtitle renders regardless of fetch state and is unique to this page.
-    expect(screen.getByText('0 experiments')).toBeInTheDocument();
+    expect(await screen.findByText('Global Models & Contributors')).toBeInTheDocument();
+    expect(screen.getAllByText('Global Models').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('MIA Reports').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Client Feedback').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Federated monitor')).not.toBeInTheDocument();
+    expect(screen.queryByText('Comparison')).not.toBeInTheDocument();
   });
 
-  it('renders experiment detail page at /experiments/:id', () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/experiments/test-exp-123');
-    // Detail page mounts and fetches; the loading indicator is deterministic.
-    expect(screen.getByLabelText('Loading experiment')).toBeInTheDocument();
-  });
+  it('navigates between Admin MIA Reports and Client Feedback', async () => {
+    localStorage.setItem('authToken', makeJwt({ userId: 'admin-1', username: 'admin', role: 'admin' }));
+    renderAt('/');
+    await screen.findByText('Global Models & Contributors');
 
-  it('renders comparison page at /comparison', async () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/comparison');
-    // Comparison shows a full-page spinner while the initial fetch is loading
-    // (Comparison.jsx guards on `status === 'loading' && experiments.length === 0`).
-    // With no server the fetch rejects, the gate clears, and the heading renders.
+    fireEvent.click(screen.getAllByText('MIA Reports')[0]);
     await waitFor(() => {
-      expect(screen.getByText('Experiment Comparison')).toBeInTheDocument();
+      expect(screen.getByText('MIA Report Generation & Approval')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getAllByText('Client Feedback')[0]);
+    await waitFor(() => {
+      expect(screen.getByText('Client Model Feedback')).toBeInTheDocument();
     });
   });
 
-  it('renders settings page at /settings', () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/settings');
-    expect(
-      screen.getByText('Configure application preferences and system settings')
-    ).toBeInTheDocument();
-  });
-
-  it('redirects to login for protected routes without auth', async () => {
-    renderAt('/experiments');
-    await waitFor(() => {
-      expect(screen.getByText('SentryFL')).toBeInTheDocument();
-      expect(usernameField()).toBeInTheDocument();
-    });
-  });
-
-  it('maintains layout with navigation on authenticated routes', () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/');
-    // Brand + nav labels render in both drawers, so match all copies.
-    expect(screen.getAllByText('Federated Learning').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Overview').length).toBeGreaterThan(0);
+  it('renders Client 4-section navigation when logged in as client user', async () => {
+    localStorage.setItem('authToken', makeJwt({ userId: 'u1', username: 'client1', role: 'user' }));
+    renderAt('/client');
+    expect(await screen.findByText('Old Experiments & Federated Rounds')).toBeInTheDocument();
     expect(screen.getAllByText('New Experiment').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Experiments').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Comparison').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Settings').length).toBeGreaterThan(0);
-  });
-});
-
-describe('Route Navigation Tests', () => {
-  beforeEach(() => {
-    localStorage.clear();
-    localStorage.setItem('authToken', 'test-token');
+    expect(screen.getAllByText('Old Experiments').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Scripts for Predictions').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Feedback of Model').length).toBeGreaterThan(0);
   });
 
-  it('navigates to /experiments/new when New Experiment link is clicked', async () => {
-    renderAt('/');
+  it('renders New Experiment, Prediction Scripts, and Model Feedback routes for clients', async () => {
+    localStorage.setItem('authToken', makeJwt({ userId: 'u1', username: 'client1', role: 'user' }));
+    renderAt('/client');
+    await screen.findByText('Old Experiments & Federated Rounds');
+
     fireEvent.click(screen.getAllByText('New Experiment')[0]);
     await waitFor(() => {
       expect(screen.getByText('Create New Experiment')).toBeInTheDocument();
     });
-  });
 
-  it('navigates to /experiments when Experiments link is clicked', async () => {
-    renderAt('/');
-    fireEvent.click(screen.getAllByText('Experiments')[0]);
+    fireEvent.click(screen.getAllByText('Scripts for Predictions')[0]);
     await waitFor(() => {
-      expect(screen.getByText('0 experiments')).toBeInTheDocument();
+      expect(screen.getByText('1. Choose Target Global Model')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getAllByText('Feedback of Model')[0]);
+    await waitFor(() => {
+      expect(screen.getByText('Submit Global Model Feedback')).toBeInTheDocument();
     });
   });
 
-  it('navigates to /comparison when Comparison link is clicked', async () => {
-    renderAt('/');
-    fireEvent.click(screen.getAllByText('Comparison')[0]);
+  it('redirects unauthenticated users from protected routes to /login', async () => {
+    renderAt('/client/feedback');
     await waitFor(() => {
-      expect(screen.getByText('Experiment Comparison')).toBeInTheDocument();
-    });
-  });
-
-  it('navigates to /settings when Settings link is clicked', async () => {
-    renderAt('/');
-    fireEvent.click(screen.getAllByText('Settings')[0]);
-    await waitFor(() => {
-      expect(
-        screen.getByText('Configure application preferences and system settings')
-      ).toBeInTheDocument();
-    });
-  });
-
-  it('navigates back to the overview when Overview link is clicked', async () => {
-    renderAt('/experiments');
-    expect(screen.getByText('0 experiments')).toBeInTheDocument();
-    fireEvent.click(screen.getAllByText('Overview')[0]);
-    await waitFor(() => {
-      expect(screen.getByText('Live status of your federated learning runs')).toBeInTheDocument();
+      expect(usernameField()).toBeInTheDocument();
     });
   });
 });
-
-describe('PrivateRoute Authentication Guard Tests', () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
-  it('redirects unauthenticated user from / to /login', () => {
-    renderAt('/');
-    expect(screen.getByText('SentryFL')).toBeInTheDocument();
-    expect(usernameField()).toBeInTheDocument();
-    expect(passwordField()).toBeInTheDocument();
-  });
-
-  it('redirects unauthenticated user from /experiments to /login', () => {
-    renderAt('/experiments');
-    expect(screen.getByText('SentryFL')).toBeInTheDocument();
-    expect(usernameField()).toBeInTheDocument();
-  });
-
-  it('redirects unauthenticated user from /experiments/new to /login', () => {
-    renderAt('/experiments/new');
-    expect(screen.getByText('SentryFL')).toBeInTheDocument();
-    expect(usernameField()).toBeInTheDocument();
-  });
-
-  it('redirects unauthenticated user from /experiments/:id to /login', () => {
-    renderAt('/experiments/test-123');
-    expect(screen.getByText('SentryFL')).toBeInTheDocument();
-    expect(usernameField()).toBeInTheDocument();
-  });
-
-  it('redirects unauthenticated user from /comparison to /login', () => {
-    renderAt('/comparison');
-    expect(screen.getByText('SentryFL')).toBeInTheDocument();
-    expect(usernameField()).toBeInTheDocument();
-  });
-
-  it('redirects unauthenticated user from /settings to /login', () => {
-    renderAt('/settings');
-    expect(screen.getByText('SentryFL')).toBeInTheDocument();
-    expect(usernameField()).toBeInTheDocument();
-  });
-
-  it('allows authenticated user to access protected routes', () => {
-    localStorage.setItem('authToken', 'test-token');
-    renderAt('/');
-    // Should NOT redirect to login.
-    expect(screen.queryByLabelText(/^username/i)).not.toBeInTheDocument();
-    expect(screen.queryByLabelText(/^password/i)).not.toBeInTheDocument();
-    // Should show dashboard content.
-    expect(screen.getByText('Live status of your federated learning runs')).toBeInTheDocument();
-  });
-});
-

@@ -143,6 +143,27 @@ describe('Error Handling Middleware', () => {
         { field: 'epsilon', message: 'Must be positive' },
       ]);
     });
+
+    it('should extract FastAPI detail string from Python backend error', () => {
+      const axiosError = {
+        response: {
+          status: 409,
+          data: {
+            detail: "Experiment is currently 'completed' and not accepting model updates",
+          },
+        },
+      };
+
+      const result = transformAxiosError(axiosError);
+
+      expect(result).toEqual({
+        error: 'Backend Error',
+        message: "Experiment is currently 'completed' and not accepting model updates",
+        details: null,
+        statusCode: 409,
+        timestamp: expect.any(String),
+      });
+    });
   });
 
   describe('notFoundHandler', () => {

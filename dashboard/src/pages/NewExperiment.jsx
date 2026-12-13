@@ -13,7 +13,7 @@ import apiClient from '../api/client';
 import ScienceIcon from '@mui/icons-material/Science';
 import { PageHeader } from '../components/ui';
 
-const defaultConfig = { experiment: { name: '', seed: 42 }, data: { dataset: 'SMD', data_source: 'synthetic', window_size: 100, stride: 1, max_train_rows: 2000, max_test_rows: 1000 }, model: { backbone: 'gpt2', hidden_dim: 768, dropout: 0.1 }, training: { num_rounds: 100, local_epochs: 5, batch_size: 32, learning_rate: 0.001 }, federated: { num_clients: 20, clients_per_round: 10, partition_strategy: 'iid', client_data_mode: 'redundant', client_overlap_ratio: 0.5, aggregation: 'fedavg', aggregation_flow: 'sequential_fedavg', federation_mode: 'remote' }, privacy: { enabled: true, epsilon: 1, delta: 0.00001 }, parameter_efficiency: { adms_enabled: true, selection_ratio: 0.05 }, optimization: { quantization_enabled: true }, workflow_mode: 'sentryfl' };
+const defaultConfig = { experiment: { name: '', seed: 42 }, data: { dataset: 'SMD', data_source: 'synthetic', window_size: 100, stride: 1, max_train_rows: 1000, max_test_rows: 200 }, model: { backbone: 'gpt2', hidden_dim: 128, dropout: 0.1 }, training: { num_rounds: 3, local_epochs: 5, batch_size: 32, learning_rate: 0.001 }, federated: { num_clients: 3, clients_per_round: 1, partition_strategy: 'iid', client_data_mode: 'redundant', client_overlap_ratio: 0.5, aggregation: 'fedavg', aggregation_flow: 'sequential_fedavg', federation_mode: 'remote' }, privacy: { enabled: true, epsilon: 1, delta: 0.00001 }, parameter_efficiency: { adms_enabled: true, selection_ratio: 0.05 }, optimization: { quantization_enabled: true }, workflow_mode: 'sentryfl' };
 const update = (config, section, field, value) => ({ ...config, [section]: { ...config[section], [field]: value } });
 const toApiConfig = (config) => ({
   model_type: 'autoencoder',
@@ -54,6 +54,7 @@ const toApiConfig = (config) => ({
 const NewExperiment = () => {
   const dispatch = useDispatch();
   const navigate = useNavigate();
+  const currentUser = useSelector((state) => state.auth?.user);
   const status = useSelector(selectExperimentsStatus);
   const error = useSelector(selectExperimentsError);
   const [config, setConfig] = useState(defaultConfig);
@@ -71,7 +72,9 @@ const NewExperiment = () => {
     const result = await dispatch(createExperiment(toApiConfig(config)));
     if (createExperiment.fulfilled.match(result)) {
       const newId = result.payload.id ?? result.payload.experiment_id;
-      if (newId) navigate(`/experiments/${newId}`);
+      if (newId) {
+        navigate(currentUser?.role === 'admin' ? '/' : `/client?experiment=${newId}`);
+      }
     }
   };
   const loadTemplate = async (event) => {

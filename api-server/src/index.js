@@ -72,11 +72,13 @@ const configsRouter = require('./routes/configs');
 const internalRouter = require('./routes/internal');
 const adminRouter = require('./routes/admin');
 const miaReportsRouter = require('./routes/miaReports');
+const feedbackRouter = require('./routes/feedback');
 app.use('/api/auth', authRouter);
 app.use('/api/experiments', experimentsRouter);
 app.use('/api/configs', configsRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/mia-reports', miaReportsRouter);
+app.use('/api/feedback', feedbackRouter);
 app.use('/internal', internalRouter);
 
 // Initialize WebSocket server
@@ -114,7 +116,20 @@ async function start() {
 // Graceful shutdown
 async function shutdown(signal) {
   console.info(`\n${signal} received, shutting down gracefully...`);
-  server.close(() => {});
+  const forceExitTimer = setTimeout(() => process.exit(1), 5000);
+  if (typeof forceExitTimer.unref === 'function') forceExitTimer.unref();
+  try {
+    wsServer.io.close();
+  } catch (err) {
+    // Ignore socket close error during shutdown
+  }
+  try {
+    experimentsRouter.experimentCache?.close?.();
+    require('./services/cacheService').cache?.close?.();
+  } catch (err) {
+    // Ignore cache timer cleanup errors
+  }
+  await new Promise((resolve) => server.close(() => resolve()));
   await db.disconnect();
   process.exit(0);
 }
