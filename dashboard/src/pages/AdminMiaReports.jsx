@@ -132,7 +132,13 @@ const AdminMiaReports = () => {
         subtitle="Approve client MIA requests and run live empirical Membership Inference Attack evaluations on global models."
         icon={<SecurityIcon />}
         actions={(
-          <Button size="small" variant="outlined" startIcon={<RefreshRoundedIcon />} onClick={loadMiaRequests}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<RefreshRoundedIcon />}
+            onClick={loadMiaRequests}
+            sx={{ whiteSpace: 'nowrap' }}
+          >
             Refresh requests
           </Button>
         )}

@@ -71,7 +71,7 @@ export function PageHeader({ title, subtitle, actions, icon }) {
         </Box>
       </Stack>
       {actions && (
-        <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}>
+        <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', flexShrink: 0 }}>
           {actions}
         </Stack>
       )}

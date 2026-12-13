@@ -14,19 +14,21 @@ import authReducer from '../store/slices/authSlice';
 import notificationsReducer from '../store/slices/notificationsSlice';
 import experimentsReducer from '../store/slices/experimentsSlice';
 
+let mockPathname = '/';
+
 // Mock react-router-dom hooks
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual('react-router-dom');
   return {
     ...actual,
     useNavigate: () => vi.fn(),
-    useLocation: () => ({ pathname: '/' }),
+    useLocation: () => ({ pathname: mockPathname }),
   };
 });
 
 // Layout selects from auth, notifications, and experiments slices and mounts
 // the app-wide live subscription, so it needs a real store with those slices.
-const renderLayout = () =>
+const renderLayout = (preloadedState) =>
   render(
     <Provider
       store={configureStore({
@@ -35,6 +37,7 @@ const renderLayout = () =>
           notifications: notificationsReducer,
           experiments: experimentsReducer,
         },
+        ...(preloadedState ? { preloadedState } : {}),
       })}
     >
       <BrowserRouter>
@@ -47,6 +50,7 @@ describe('Layout Component', () => {
   beforeEach(() => {
     // Clear localStorage before each test
     localStorage.clear();
+    mockPathname = '/';
   });
 
   it('renders navigation sidebar with simplified admin links', () => {
@@ -98,5 +102,26 @@ describe('Layout Component', () => {
 
     // Check token is removed
     expect(localStorage.getItem('authToken')).toBeNull();
+  });
+
+  it('highlights only Scripts for Predictions when at /client/predictions', () => {
+    mockPathname = '/client/predictions';
+    renderLayout({
+      auth: {
+        user: { username: 'client1', role: 'user' },
+        token: 'tok',
+        isAuthenticated: true,
+        loading: false,
+        error: null,
+      },
+    });
+
+    const oldLinks = screen.getAllByRole('link', { name: 'Old Experiments' });
+    const predLinks = screen.getAllByRole('link', { name: 'Scripts for Predictions' });
+
+    expect(predLinks.length).toBeGreaterThan(0);
+    expect(oldLinks.length).toBeGreaterThan(0);
+    predLinks.forEach((link) => expect(link).toHaveClass('Mui-selected'));
+    oldLinks.forEach((link) => expect(link).not.toHaveClass('Mui-selected'));
   });
 });

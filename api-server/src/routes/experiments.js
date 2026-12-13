@@ -1910,6 +1910,16 @@ router.get(
       experiment = await getPersistedExperiment(id);
     }
 
+    const scrubContributor = (c = {}) => {
+      const isHidden = Boolean(c.stats_hidden) || c.loss == null;
+      if (!isHidden) return c;
+      const copy = { ...c, stats_hidden: true };
+      delete copy.loss;
+      delete copy.accuracy;
+      delete copy.local_accuracy;
+      return copy;
+    };
+
     try {
       const response = await axiosClient.get(`/train/${id}/versions`);
       const data = response.data || {};
@@ -1919,16 +1929,6 @@ router.get(
           experiment_id: id,
         });
       }
-
-      const scrubContributor = (c = {}) => {
-        const isHidden = Boolean(c.stats_hidden) || c.loss == null;
-        if (!isHidden) return c;
-        const copy = { ...c, stats_hidden: true };
-        delete copy.loss;
-        delete copy.accuracy;
-        delete copy.local_accuracy;
-        return copy;
-      };
 
       const contributors = (data.contributors || [])
         .filter((c) => user.role === 'admin' || c.client_id === user.username)
@@ -1948,6 +1948,49 @@ router.get(
     } catch (error) {
       if (error instanceof AppError) throw error;
       if (error.response?.status === 404) {
+        if (!isTestEnv() && experiment) {
+          if (!isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+            throw new AppError('Access denied: You do not have permission to view this model', 403, {
+              experiment_id: id,
+            });
+          }
+          const trainDb = await getMetricRecords(id, { category: 'training', limit: 200, offset: 0 });
+          const training = redactHiddenTrainingMetrics(trainDb.metrics || []);
+          const byClient = new Map();
+          training.forEach((entry) => {
+            const recs = Array.isArray(entry?.data) ? entry.data : [entry];
+            recs.forEach((rec) => {
+              const ledger = Array.isArray(rec?.client_ledger)
+                ? rec.client_ledger
+                : (Array.isArray(rec?.client_metrics) ? rec.client_metrics : []);
+              ledger.forEach((item) => {
+                if (!item?.client_id) return;
+                if (user.role !== 'admin' && item.client_id !== user.username) return;
+                const prev = byClient.get(item.client_id);
+                const itemRound = item.round ?? rec.round ?? 0;
+                const uploadsCount = (prev?.uploads_count || 0) + (item.uploads_count || 1);
+                const merged = scrubContributor({
+                  ...prev,
+                  ...item,
+                  round: Math.max(prev?.round ?? 0, itemRound),
+                  uploads_count: uploadsCount,
+                  status: item.status || prev?.status || 'accepted',
+                });
+                byClient.set(item.client_id, merged);
+              });
+            });
+          });
+          return res.status(200).json({
+            experiment_id: id,
+            current_round: experiment.current_round ?? 0,
+            total_rounds: experiment.config?.num_rounds ?? experiment.total_rounds ?? 0,
+            status: experiment.status,
+            contributors: Array.from(byClient.values()),
+            revert_history: [],
+            versions: [],
+            persisted_fallback: true,
+          });
+        }
         throw new AppError('Experiment not found', 404, { experiment_id: id });
       }
       throw error;

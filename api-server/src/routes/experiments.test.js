@@ -1948,5 +1948,47 @@ describe('Experiment Management API', () => {
       expect(revRes.body.reverted).toBe(true);
       expect(revRes.body.current_round).toBe(1);
     });
+
+    test('should scrub hidden contributor stats on GET /versions and return 404 when missing', async () => {
+      const experimentId = '123e4567-e89b-12d3-a456-426614174206';
+      axiosMock.onGet(`/train/${experimentId}/versions`).reply(200, {
+        experiment_id: experimentId,
+        current_round: 1,
+        total_rounds: 3,
+        status: 'running',
+        federation_mode: 'remote',
+        contributors: [
+          { client_id: 'client1', round: 1, num_samples: 250, stats_hidden: true, loss: 0.42, accuracy: 0.88 },
+          { client_id: 'client2', round: 1, num_samples: 300, stats_hidden: false, loss: 0.25, accuracy: 0.91 },
+        ],
+        versions: [
+          {
+            round: 1,
+            contributors: [
+              { client_id: 'client1', stats_hidden: true, loss: 0.42 },
+            ],
+          },
+        ],
+      });
+
+      const adminRes = await request(app)
+        .get(`/api/experiments/${experimentId}/versions`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .expect(200);
+
+      expect(adminRes.body.contributors).toHaveLength(2);
+      const hiddenEntry = adminRes.body.contributors.find((c) => c.client_id === 'client1');
+      expect(hiddenEntry.stats_hidden).toBe(true);
+      expect(hiddenEntry.loss).toBeUndefined();
+      expect(hiddenEntry.accuracy).toBeUndefined();
+      expect(adminRes.body.versions[0].contributors[0].loss).toBeUndefined();
+
+      const missingId = '123e4567-e89b-12d3-a456-426614174299';
+      axiosMock.onGet(`/train/${missingId}/versions`).reply(404, { detail: 'Experiment not found' });
+      await request(app)
+        .get(`/api/experiments/${missingId}/versions`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .expect(404);
+    });
   });
 });

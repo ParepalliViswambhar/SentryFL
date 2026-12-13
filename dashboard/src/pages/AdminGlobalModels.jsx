@@ -22,6 +22,7 @@ import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded';
 import RestoreRoundedIcon from '@mui/icons-material/RestoreRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
 import MergeTypeRoundedIcon from '@mui/icons-material/MergeTypeRounded';
+import DeleteOutlineRoundedIcon from '@mui/icons-material/DeleteOutlineRounded';
 import { fetchExperiments, selectAllExperiments } from '../store/slices/experimentsSlice';
 import apiClient from '../api/client';
 import { PageHeader, Panel, StatTile, StatusChip } from '../components/ui';
@@ -33,10 +34,15 @@ const AdminGlobalModels = () => {
   const [versionsData, setVersionsData] = useState(null);
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [revertReason, setRevertReason] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionState, setActionState] = useState({ state: 'idle', message: '' });
 
   const selected = experiments.find((exp) => exp.id === selectedId) || experiments[0];
   const expId = selected?.id;
+
+  useEffect(() => {
+    setConfirmDelete(false);
+  }, [expId]);
 
   const loadModelState = useCallback(async () => {
     dispatch(fetchExperiments({ limit: 50 }));
@@ -121,6 +127,25 @@ const AdminGlobalModels = () => {
     }
   };
 
+  const handleDeleteExperiment = async () => {
+    if (!expId) return;
+    setActionState({ state: 'loading', message: 'Deleting experiment...' });
+    try {
+      await apiClient.delete(`/experiments/${expId}`, { timeout: 60000 });
+      setConfirmDelete(false);
+      setSelectedId('');
+      setVersionsData(null);
+      setActionState({ state: 'success', message: 'Experiment deleted successfully.' });
+      await dispatch(fetchExperiments({ limit: 50 }));
+    } catch (err) {
+      setConfirmDelete(false);
+      setActionState({
+        state: 'error',
+        message: err.response?.data?.message || 'Unable to delete experiment.',
+      });
+    }
+  };
+
   const currentRound = versionsData?.current_round ?? selected?.currentRound ?? 0;
   const totalRounds = versionsData?.total_rounds ?? selected?.totalRounds ?? 0;
   const contributors = versionsData?.contributors || [];
@@ -197,6 +222,36 @@ const AdminGlobalModels = () => {
                 >
                   Aggregate Queued Updates
                 </Button>
+                {confirmDelete ? (
+                  <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                    <Button
+                      variant="contained"
+                      color="error"
+                      startIcon={<DeleteOutlineRoundedIcon />}
+                      onClick={handleDeleteExperiment}
+                      disabled={!expId || actionState.state === 'loading'}
+                    >
+                      Confirm Delete
+                    </Button>
+                    <Button
+                      variant="text"
+                      onClick={() => setConfirmDelete(false)}
+                      disabled={actionState.state === 'loading'}
+                    >
+                      Cancel
+                    </Button>
+                  </Stack>
+                ) : (
+                  <Button
+                    variant="outlined"
+                    color="error"
+                    startIcon={<DeleteOutlineRoundedIcon />}
+                    onClick={() => setConfirmDelete(true)}
+                    disabled={!expId || actionState.state === 'loading'}
+                  >
+                    Delete Experiment
+                  </Button>
+                )}
               </Stack>
             </Stack>
           </Panel>

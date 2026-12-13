@@ -114,7 +114,7 @@ const Layout = () => {
   };
 
   const isSelected = (path) => {
-    if (path === '/') return location.pathname === '/';
+    if (path === '/' || path === '/client') return location.pathname === path;
     if (path === '/experiments') {
       return location.pathname.startsWith('/experiments') && location.pathname !== '/experiments/new';
     }

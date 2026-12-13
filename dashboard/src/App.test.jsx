@@ -77,9 +77,9 @@ describe('App Routing Integration', () => {
     });
   });
 
-  it('renders Client 4-section navigation when logged in as client user', async () => {
+  it('redirects client user from / to /client and renders 4-section navigation', async () => {
     localStorage.setItem('authToken', makeJwt({ userId: 'u1', username: 'client1', role: 'user' }));
-    renderAt('/client');
+    renderAt('/');
     expect(await screen.findByText('Old Experiments & Federated Rounds')).toBeInTheDocument();
     expect(screen.getAllByText('New Experiment').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Old Experiments').length).toBeGreaterThan(0);

@@ -170,6 +170,7 @@ const ClientWorkspace = () => {
       setSelectedFile(e.target.files[0]);
       setUploadStatus({ state: 'idle', message: '', details: null });
     }
+    e.target.value = '';
   };
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';

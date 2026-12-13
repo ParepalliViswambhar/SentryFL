@@ -56,8 +56,7 @@ export default function NotificationToast() {
       open
       autoHideDuration={currentNotification.autoDismiss ? AUTO_DISMISS_DURATION : null}
       onClose={handleClose}
-      anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
-      sx={{ mt: 8 }} // clear the fixed app bar
+      anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
     >
       <Alert
         onClose={handleClose}

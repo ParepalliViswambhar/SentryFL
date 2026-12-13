@@ -90,7 +90,7 @@ function App() {
 function RoleHome() {
   const user = useSelector(selectCurrentUser);
   const role = getEffectiveRole(user);
-  return role === 'admin' || !role ? <AdminGlobalModels /> : <ClientWorkspace />;
+  return role === 'admin' || !role ? <AdminGlobalModels /> : <Navigate to="/client" replace />;
 }
 
 function AdminRoute({ children }) {

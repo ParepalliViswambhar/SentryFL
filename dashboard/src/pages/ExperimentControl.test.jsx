@@ -58,6 +58,9 @@ describe('client and admin control pages', () => {
     );
     expect(screen.getByText('Global Models & Contributors')).toBeInTheDocument();
     expect(screen.getByText('Model Snapshots & Revert')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Delete Experiment/i }));
+    expect(screen.getByRole('button', { name: /Confirm Delete/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Cancel/i })).toBeInTheDocument();
   });
 
   it('renders prediction scripts and model feedback client sections cleanly', () => {
