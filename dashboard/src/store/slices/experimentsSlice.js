@@ -169,9 +169,11 @@ const applyHeartbeat = (state, fields) => {
  */
 export const fetchExperiments = createAsyncThunk(
   'experiments/fetchAll',
-  async (_, { rejectWithValue }) => {
+  async (params = {}, { rejectWithValue }) => {
     try {
-      const response = await apiClient.get('/experiments');
+      const response = await apiClient.get('/experiments', {
+        params: { limit: 100, ...(params && typeof params === 'object' ? params : {}) },
+      });
       return extractExperimentList(response.data);
     } catch (error) {
       return rejectWithValue(error.response?.data || error.message);
@@ -184,9 +186,11 @@ export const fetchExperiments = createAsyncThunk(
  */
 export const fetchFederatedExperiments = createAsyncThunk(
   'experiments/fetchFederated',
-  async (_, { rejectWithValue }) => {
+  async (params = {}, { rejectWithValue }) => {
     try {
-      const response = await apiClient.get('/experiments/federated');
+      const response = await apiClient.get('/experiments/federated', {
+        params: { limit: 100, ...(params && typeof params === 'object' ? params : {}) },
+      });
       return extractExperimentList(response.data);
     } catch (error) {
       return rejectWithValue(error.response?.data || error.message);
@@ -465,8 +469,19 @@ const experimentsSlice = createSlice({
       })
       .addCase(createExperiment.fulfilled, (state, action) => {
         state.status = 'succeeded';
-        state.list.unshift(action.payload); // Add to beginning of list
-        state.current = action.payload;
+        const submittedConfig = action.meta?.arg;
+        const created = normalizeExperiment({
+          ...(submittedConfig ? { config: submittedConfig } : {}),
+          ...action.payload,
+          name: action.payload?.name ?? submittedConfig?.experiment_name,
+        });
+        state.list.unshift(created); // Add to beginning of list
+        state.current = created;
+        const federationMode = created?.config?.federation_mode ?? submittedConfig?.federation_mode;
+        if (federationMode === 'remote') {
+          const existing = Array.isArray(state.federatedList) ? state.federatedList : [];
+          state.federatedList = [created, ...existing.filter((exp) => exp.id !== created.id)];
+        }
       })
       .addCase(createExperiment.rejected, (state, action) => {
         state.status = 'failed';

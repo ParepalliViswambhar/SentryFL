@@ -101,6 +101,28 @@ class BaselineComparison:
         }
 
 
+def _suspend_qat(model: nn.Module):
+    saved = []
+    for mod in model.modules():
+        fq = getattr(mod, "fake_quant_enabled", None)
+        obs = getattr(mod, "observer_enabled", None)
+        if fq is not None or obs is not None:
+            saved.append((mod, fq.clone() if fq is not None else None, obs.clone() if obs is not None else None))
+            if fq is not None:
+                fq.fill_(0)
+            if obs is not None:
+                obs.fill_(0)
+    return saved
+
+
+def _restore_qat(saved) -> None:
+    for mod, fq, obs in saved:
+        if fq is not None and hasattr(mod, "fake_quant_enabled"):
+            mod.fake_quant_enabled.copy_(fq)
+        if obs is not None and hasattr(mod, "observer_enabled"):
+            mod.observer_enabled.copy_(obs)
+
+
 class EvaluationPipeline:
     """
     Comprehensive evaluation pipeline for anomaly detection models
@@ -180,54 +202,58 @@ class EvaluationPipeline:
         self.model.eval()
         scores = []
         latencies = []
-        
-        with torch.no_grad():
-            if isinstance(test_data, torch.Tensor):
-                # Process tensor in batches
-                num_samples = test_data.shape[0]
+
+        qat_state = _suspend_qat(self.model)
+        try:
+            with torch.no_grad():
+                if isinstance(test_data, torch.Tensor):
+                    # Process tensor in batches
+                    num_samples = test_data.shape[0]
+                    
+                    for i in range(0, num_samples, batch_size):
+                        batch = test_data[i:i + batch_size].to(self.device)
+                        
+                        # Measure latency per batch
+                        start_time = time.time()
+                        batch_scores = self.model(batch)
+                        end_time = time.time()
+                        
+                        # Record per-sample latency
+                        batch_latency_ms = ((end_time - start_time) / batch.shape[0]) * 1000
+                        latencies.extend([batch_latency_ms] * batch.shape[0])
+                        
+                        # Flatten scores to 1D
+                        if batch_scores.dim() > 1:
+                            batch_scores = batch_scores.squeeze(-1)
+                        
+                        scores.append(batch_scores.cpu().numpy())
                 
-                for i in range(0, num_samples, batch_size):
-                    batch = test_data[i:i + batch_size].to(self.device)
-                    
-                    # Measure latency per batch
-                    start_time = time.time()
-                    batch_scores = self.model(batch)
-                    end_time = time.time()
-                    
-                    # Record per-sample latency
-                    batch_latency_ms = ((end_time - start_time) / batch.shape[0]) * 1000
-                    latencies.extend([batch_latency_ms] * batch.shape[0])
-                    
-                    # Flatten scores to 1D
-                    if batch_scores.dim() > 1:
-                        batch_scores = batch_scores.squeeze(-1)
-                    
-                    scores.append(batch_scores.cpu().numpy())
-            
-            else:
-                # Process DataLoader
-                for batch in test_data:
-                    if isinstance(batch, (list, tuple)):
-                        batch_x = batch[0].to(self.device)
-                        batch_size_actual = batch_x.shape[0]
-                    else:
-                        batch_x = batch.to(self.device)
-                        batch_size_actual = batch_x.shape[0]
-                    
-                    # Measure latency
-                    start_time = time.time()
-                    batch_scores = self.model(batch_x)
-                    end_time = time.time()
-                    
-                    # Record per-sample latency
-                    batch_latency_ms = ((end_time - start_time) / batch_size_actual) * 1000
-                    latencies.extend([batch_latency_ms] * batch_size_actual)
-                    
-                    # Flatten scores
-                    if batch_scores.dim() > 1:
-                        batch_scores = batch_scores.squeeze(-1)
-                    
-                    scores.append(batch_scores.cpu().numpy())
+                else:
+                    # Process DataLoader
+                    for batch in test_data:
+                        if isinstance(batch, (list, tuple)):
+                            batch_x = batch[0].to(self.device)
+                            batch_size_actual = batch_x.shape[0]
+                        else:
+                            batch_x = batch.to(self.device)
+                            batch_size_actual = batch_x.shape[0]
+                        
+                        # Measure latency
+                        start_time = time.time()
+                        batch_scores = self.model(batch_x)
+                        end_time = time.time()
+                        
+                        # Record per-sample latency
+                        batch_latency_ms = ((end_time - start_time) / batch_size_actual) * 1000
+                        latencies.extend([batch_latency_ms] * batch_size_actual)
+                        
+                        # Flatten scores
+                        if batch_scores.dim() > 1:
+                            batch_scores = batch_scores.squeeze(-1)
+                        
+                        scores.append(batch_scores.cpu().numpy())
+        finally:
+            _restore_qat(qat_state)
         
         # Concatenate all scores
         scores = np.concatenate(scores)

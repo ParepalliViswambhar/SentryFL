@@ -30,7 +30,7 @@ const configSchema = Joi.object({
 
   // Model configuration
   model_type: Joi.string()
-    .valid('lstm', 'autoencoder', 'isolation_forest', 'one_class_svm')
+    .valid('patch_plm', 'gpt2', 'window_vae', 'student_lstm', 'lstm', 'autoencoder', 'isolation_forest', 'one_class_svm')
     .required()
     .description('Type of anomaly detection model'),
 
@@ -156,7 +156,7 @@ const configUpdateSchema = Joi.object({
     .description('Tags for configuration organization'),
 
   model_type: Joi.string()
-    .valid('lstm', 'autoencoder', 'isolation_forest', 'one_class_svm')
+    .valid('patch_plm', 'gpt2', 'window_vae', 'student_lstm', 'lstm', 'autoencoder', 'isolation_forest', 'one_class_svm')
     .optional()
     .description('Type of anomaly detection model'),
 

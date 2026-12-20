@@ -81,15 +81,20 @@ apiClient.interceptors.response.use(
     if (error.response) {
       // Server responded with error status
       const { status, data } = error.response;
+      const reqUrl = String(error.config?.url || '');
+      const isAuthEndpoint = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/register');
 
-      if (status === 401) {
+      if (status === 401 && !isAuthEndpoint) {
         localStorage.removeItem('authToken');
-        window.location.href = '/login';
+        localStorage.removeItem('user');
+        if (window.location.pathname !== '/login') {
+          window.location.href = '/login';
+        }
       }
 
-      // Dispatch notification if store is available
-      if (storeRef && !skipErrorToast) {
-        let message = data.message || error.message;
+      // Dispatch notification if store is available (auth forms display inline 401 feedback)
+      if (storeRef && !skipErrorToast && !(isAuthEndpoint && status === 401)) {
+        let message = data.message || data.error || error.message;
         let details = '';
 
         switch (status) {
@@ -128,6 +133,8 @@ apiClient.interceptors.response.use(
       }[status];
       if (logMessage) {
         console.error(logMessage, data.message || error.message);
+      } else if (isAuthEndpoint && status === 401) {
+        console.warn('Authentication rejected:', data.message || error.message);
       } else {
         console.error('API Error:', status, data.message || error.message);
       }

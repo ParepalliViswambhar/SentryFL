@@ -470,6 +470,16 @@ class AggregationServer:
             f"avg_param_variance={stats['avg_parameter_variance']:.6f}"
         )
         
+        # Apply validated client calibration buffers cleanly (non-parametric inference thresholds)
+        accepted_cals = [
+            (upd.get('metrics') or {}).get('_calibration_buffers')
+            for cid, upd in self.pending_updates.items()
+            if cid not in (stats.get('rejected_updates') or {})
+            and isinstance((upd.get('metrics') or {}).get('_calibration_buffers'), dict)
+        ]
+        if accepted_cals:
+            self._apply_calibration_buffers(accepted_cals)
+
         # Save aggregation history
         self.aggregation_history.append(stats)
         
@@ -482,6 +492,43 @@ class AggregationServer:
         self.rejected_updates.clear()
         
         return stats
+
+    @torch.no_grad()
+    def _apply_calibration_buffers(self, buffer_dicts: List[Dict[str, Any]]) -> None:
+        """Merge accepted client operating mode & scalar threshold buffers onto the global model safely."""
+        model_buffers = dict(self.global_model.named_buffers())
+        allowed = {
+            "cls_threshold",
+            "is_unsupervised",
+        }
+        latest_cal = buffer_dicts[-1]
+        for bname, raw_val in latest_cal.items():
+            if bname not in allowed or bname not in model_buffers:
+                continue
+            target_buf = model_buffers[bname]
+            try:
+                t_val = torch.as_tensor(raw_val, dtype=target_buf.dtype, device=target_buf.device)
+                if t_val.shape != target_buf.shape:
+                    continue
+                if t_val.is_floating_point() and (torch.isnan(t_val).any() or torch.isinf(t_val).any()):
+                    continue
+                if bname == "cls_threshold":
+                    t_val = t_val.clamp(0.015, 0.90)
+                elif bname == "calibrated_threshold":
+                    t_val = t_val.clamp(1.5, 5.0)
+                elif bname == "is_unsupervised":
+                    t_val = t_val.clamp(0, 1)
+                elif bname in ("channel_err_base", "normal_score_iqr"):
+                    t_val = t_val.clamp_min(0.05)
+                target_buf.copy_(t_val)
+            except Exception:
+                continue
+        if "is_unsupervised" in latest_cal and hasattr(self.global_model, "set_supervised_mode"):
+            try:
+                unsup_val = int(torch.as_tensor(latest_cal["is_unsupervised"]).item())
+                self.global_model.set_supervised_mode(unsup_val == 0)
+            except Exception:
+                pass
     
     def _fedavg_aggregate(self) -> Dict[str, torch.Tensor]:
         """

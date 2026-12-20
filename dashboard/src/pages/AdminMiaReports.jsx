@@ -36,6 +36,8 @@ const AdminMiaReports = () => {
   const [evaluatingDirect, setEvaluatingDirect] = useState(false);
 
   const selected = experiments.find((item) => item.id === selectedId) || experiments[0];
+  const expNameById = Object.fromEntries(experiments.map((exp) => [exp.id, exp.name || exp.id]));
+  const isSelectedRuntimeUnavailable = selected?.runtime_available === false;
 
   const loadMiaRequests = useCallback(async () => {
     try {
@@ -47,7 +49,7 @@ const AdminMiaReports = () => {
   }, []);
 
   useEffect(() => {
-    dispatch(fetchExperiments({ limit: 50 }));
+    dispatch(fetchExperiments({ limit: 100 }));
     loadMiaRequests();
   }, [dispatch, loadMiaRequests]);
 
@@ -171,7 +173,7 @@ const AdminMiaReports = () => {
                     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' }, mb: 1 }}>
                       <Box>
                         <Typography fontWeight={700}>
-                          Client: {reqItem.client_username} · Experiment {reqItem.experiment_id}
+                          Client: {reqItem.client_username} · Experiment: {reqItem.experiment_name || reqItem.mia_report?.experiment_name || expNameById[reqItem.experiment_id] || reqItem.experiment_id}
                         </Typography>
                         <Typography variant="caption" color="text.secondary">
                           Requested {new Date(reqItem.requested_at).toLocaleString()}
@@ -266,12 +268,17 @@ const AdminMiaReports = () => {
                   variant="outlined"
                   startIcon={evaluatingDirect ? <CircularProgress size={16} /> : <PlayArrowRoundedIcon />}
                   onClick={handleGenerateDirectMia}
-                  disabled={!selected?.id || evaluatingDirect}
+                  disabled={!selected?.id || isSelectedRuntimeUnavailable || evaluatingDirect}
                   sx={{ whiteSpace: 'nowrap' }}
                 >
                   {evaluatingDirect ? 'Evaluating…' : 'Generate Live MIA Report'}
                 </Button>
               </Stack>
+              {isSelectedRuntimeUnavailable && (
+                <Alert severity="warning">
+                  Live Python runtime for this historical experiment is not loaded in memory, so live MIA evaluation cannot run on this checkpoint.
+                </Alert>
+              )}
 
               {directReport && (
                 <Box sx={{ pt: 1 }}>

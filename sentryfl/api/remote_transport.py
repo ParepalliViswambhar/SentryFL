@@ -102,7 +102,19 @@ def parse_client_update_payload(
     if isinstance(loaded, dict) and ("state_dict" in loaded or "parameters" in loaded):
         parameters = loaded.get("state_dict") or loaded.get("parameters")
         num_samples = loaded.get("num_samples")
-        metrics = loaded.get("metrics")
+        raw_metrics = loaded.get("metrics")
+        metrics = dict(raw_metrics) if isinstance(raw_metrics, dict) else None
+        raw_cal = loaded.get("calibration_buffers")
+        if isinstance(raw_cal, dict) and raw_cal:
+            cal_serialized = {}
+            for bk, bv in raw_cal.items():
+                if isinstance(bv, torch.Tensor):
+                    cal_serialized[str(bk)] = bv.detach().cpu().tolist()
+                elif isinstance(bv, (int, float, list)):
+                    cal_serialized[str(bk)] = bv
+            if cal_serialized:
+                metrics = dict(metrics or {})
+                metrics["_calibration_buffers"] = cal_serialized
     elif isinstance(loaded, dict):
         parameters = loaded
     else:

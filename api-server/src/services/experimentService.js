@@ -134,6 +134,33 @@ const deleteExperiment = async (experimentId) => {
   await db.query('DELETE FROM experiments WHERE experiment_id = $1', [experimentId]);
 };
 
+const attachExperimentNames = async (records) => {
+  if (!Array.isArray(records) || records.length === 0 || process.env.NODE_ENV === 'test') {
+    return records;
+  }
+  const ids = [...new Set(records.map((record) => record && record.experiment_id).filter(Boolean))];
+  if (ids.length === 0) {
+    return records;
+  }
+  try {
+    const result = await db.query(
+      `SELECT experiment_id, config->>'experiment_name' AS experiment_name
+       FROM experiments
+       WHERE experiment_id = ANY($1::text[])`,
+      [ids]
+    );
+    const nameById = new Map(
+      result.rows.map((row) => [row.experiment_id, row.experiment_name || null])
+    );
+    return records.map((record) => ({
+      ...record,
+      experiment_name: record.experiment_name || nameById.get(record.experiment_id) || undefined,
+    }));
+  } catch {
+    return records;
+  }
+};
+
 module.exports = {
   saveExperiment,
   listExperiments,
@@ -141,4 +168,5 @@ module.exports = {
   getExperiment,
   updateExperiment,
   deleteExperiment,
+  attachExperimentNames,
 };

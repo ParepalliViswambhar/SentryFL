@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
+import numpy as np
+from sentryfl.evaluation.evaluation_pipeline import _suspend_qat, _restore_qat
 import torch
 
 
@@ -877,6 +879,10 @@ class ExperimentRunner:
                         kwargs["num_layers"] = max(layer_idxs) + 1
                     if wte is not None:
                         kwargs["vocab_size"] = int(wte.shape[0])
+                        if wte.ndim == 2:
+                            kwargs["tf_hidden"] = int(wte.shape[1])
+                    elif "backbone.dim_in_adapter.weight" in sd:
+                        kwargs["tf_hidden"] = int(sd["backbone.dim_in_adapter.weight"].shape[0])
                     if wpe is not None:
                         kwargs["max_positions"] = int(wpe.shape[0])
 
@@ -916,6 +922,18 @@ class ExperimentRunner:
                     )
                     sd = ckpt.get("state_dict", ckpt)
                     server.get_global_model().load_state_dict(sd, strict=False)
+                    r0_snap = self._restored_weights_path.parent / "rounds" / "round_0.pt"
+                    if r0_snap.exists():
+                        try:
+                            r0_ckpt = torch.load(r0_snap, map_location="cpu", weights_only=False)
+                            r0_sd = r0_ckpt.get("state_dict", r0_ckpt)
+                            trainer._mia_round0_sd = {
+                                k: v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v
+                                for k, v in r0_sd.items()
+                            }
+                        except Exception:
+                            pass
+                    self._sync_model_after_update(calibrate_threshold=False)
                     server.current_round = self.current_round
                     if self._restored_participating_clients:
                         server.participating_clients = set(self._restored_participating_clients)
@@ -959,10 +977,15 @@ class ExperimentRunner:
 
     def _build_model_artifact_payload(self, server: Any) -> Dict[str, Any]:
         model = server.get_global_model()
+        cfg_dict = self.config.model_dump() if hasattr(self.config, "model_dump") else {}
+        arch = cfg_dict.get("model_params", {}).get("model_variant") or cfg_dict.get("model_params", {}).get("backbone") or cfg_dict.get("model_type", "patch_plm")
         return {
             "experiment_id": self.experiment_id,
             "round": self.current_round,
-            "config": self.config.model_dump() if hasattr(self.config, "model_dump") else {},
+            "architecture": str(arch),
+            "input_dim": int(getattr(model, "input_dim", 38 if cfg_dict.get("dataset") == "SMD" else 41)),
+            "window_size": int(getattr(model, "window_size", cfg_dict.get("model_params", {}).get("window_size", 100))),
+            "config": cfg_dict,
             "state_dict": {
                 name: tensor.detach().cpu() if isinstance(tensor, torch.Tensor) else tensor
                 for name, tensor in model.state_dict().items()
@@ -1075,6 +1098,7 @@ class ExperimentRunner:
         upload_bytes: int,
     ) -> Dict[str, Any]:
         """Record categorized training, privacy, and communication metrics for an aggregated round."""
+        self._sync_model_after_update(calibrate_threshold=True)
         now_ts = time.time()
         client_loss_map: Dict[str, float] = {}
         stats_hidden = (
@@ -1311,6 +1335,8 @@ class ExperimentRunner:
                     pass
             next_round = self.current_round + 1
             agg_stats = server.aggregate_updates(round_num=next_round, min_clients=1)
+            if agg_stats.get("status") not in ("rejected_byzantine", "insufficient_clients") and not getattr(server, "_last_round_rejected", False):
+                self._calibrate_post_dp_cls_threshold()
             if agg_stats.get("status") == "rejected_byzantine" or getattr(server, "_last_round_rejected", False):
                 server.current_round = self.current_round
                 result["status"] = "rejected_byzantine"
@@ -1427,6 +1453,29 @@ class ExperimentRunner:
             "_recorded_event": recorded,
         }
 
+    def _sync_model_after_update(self, calibrate_threshold: bool = True) -> None:
+        """Sync QAT observers to current weights and align supervised operating threshold on held-out validation."""
+        server = getattr(self.trainer, "aggregation_server", None) if self.trainer else None
+        if server is None:
+            return
+        model = server.get_global_model()
+        cal_src = getattr(self.trainer, "validation_data", None)
+        if cal_src is None or len(cal_src) == 0:
+            cal_src = getattr(self.trainer, "calibration_data", None)
+        sample_tensor = (
+            torch.as_tensor(cal_src[:32], dtype=torch.float32)
+            if cal_src is not None and len(cal_src) > 0
+            else None
+        )
+        try:
+            from sentryfl.optimization.quantization_engine import QuantizationEngine
+            QuantizationEngine.calibrate_qat_observers(model, sample_tensor)
+        except Exception:
+            pass
+
+        if calibrate_threshold:
+            self._calibrate_post_dp_cls_threshold()
+
     def evaluate_mia_report(self) -> Dict[str, Any]:
         """Compute live Membership Inference Attack (MIA) and DP privacy report for admin dispatch."""
         self._ensure_trainer()
@@ -1438,7 +1487,7 @@ class ExperimentRunner:
             "protocol": "unavailable",
         }
         if self.trainer is not None and hasattr(self.trainer, "_measure_live_mia") and server is not None:
-            mia_metrics = self.trainer._measure_live_mia(self.current_round, max_samples=32)
+            mia_metrics = self.trainer._measure_live_mia(self.current_round, max_samples=256)
 
         with self._lock:
             history = list(self.metrics_history)
@@ -1696,6 +1745,7 @@ class ExperimentRunner:
             if sd is not None:
                 server.get_global_model().load_state_dict(sd, strict=False)
                 del sd
+            self._sync_model_after_update(calibrate_threshold=False)
             server.current_round = target_round
             if hasattr(server, "pending_updates"):
                 server.pending_updates.clear()
@@ -1738,6 +1788,233 @@ class ExperimentRunner:
             "revert_history": list(self._revert_history),
         }
 
+    def predict_csv_data(
+        self,
+        csv_text: str,
+        window_size: Optional[int] = None,
+        threshold: Optional[float] = None,
+        batch_size: int = 32,
+    ) -> Dict[str, Any]:
+        """Run stateless inference on raw CSV telemetry text using the current global model."""
+        if not isinstance(csv_text, str) or not csv_text.strip():
+            raise ValueError("csv_text must be a non-empty CSV string")
+        self._ensure_trainer()
+        server = getattr(self.trainer, "aggregation_server", None)
+        if server is None:
+            raise RuntimeError("Global model is not available yet")
+        model = server.get_global_model()
+        model.eval()
+        target_dim = int(getattr(model, "input_dim", 38 if getattr(self.config, "dataset", "SMD") == "SMD" else 41))
+
+        import tempfile
+        from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+        from sentryfl.client import SentryFLClient
+
+        is_unsup = bool(
+            getattr(model, "supports_unsupervised", False)
+            and int(getattr(model, "is_unsupervised", torch.tensor(1)).item()) == 1
+        )
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, encoding="utf-8") as tmp_f:
+                tmp_f.write(csv_text)
+                tmp_path = Path(tmp_f.name)
+
+            resolved_ws = int(window_size) if window_size is not None else None
+            if resolved_ws is None:
+                _, probe_raw, probe_labels, _, _ = SentryFLClient.load_timeseries_data_with_meta(
+                    tmp_path, window_size=1, target_dim=target_dim, robust=is_unsup
+                )
+                if probe_labels is not None or len(probe_raw) <= 32:
+                    resolved_ws = 1
+                elif len(probe_raw) < 400:
+                    resolved_ws = min(int(getattr(model, "window_size", 16)), max(8, len(probe_raw) // 10))
+                else:
+                    resolved_ws = min(int(getattr(model, "window_size", 50)), 50)
+
+            windows, raw_data, row_labels, row_label_names, _ = SentryFLClient.load_timeseries_data_with_meta(
+                tmp_path, window_size=resolved_ws, target_dim=target_dim, robust=is_unsup
+            )
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+        default_cls_thr = float(model.cls_threshold.item()) if (hasattr(model, "cls_threshold") and not is_unsup) else 0.5
+        eff_threshold = float(threshold) if threshold is not None else default_cls_thr
+
+        dev = next(model.parameters()).device
+        raw_logits: List[float] = []
+        qat_state = _suspend_qat(model)
+        try:
+            with torch.no_grad():
+                for i in range(0, len(windows), max(1, int(batch_size))):
+                    out = model(windows[i : i + max(1, int(batch_size))].to(dev))
+                    raw_logits.extend(out.detach().cpu().flatten().tolist())
+        finally:
+            _restore_qat(qat_state)
+        logit_arr = np.asarray(raw_logits, dtype=np.float32)
+
+        if is_unsup and row_labels is None and len(logit_arr) >= 20:
+            # Estimate normal baseline from lower 55% of sorted logits so heavy bursts (up to 45%) still stand out
+            low_n = max(8, int(0.55 * len(logit_arr)))
+            lower = np.sort(logit_arr)[:low_n]
+            med = float(np.median(lower))
+            mad = float(np.median(np.abs(lower - med))) * 1.4826
+            scale = max(mad, float(np.std(lower)), 0.25)
+            z_arr = (logit_arr - (med + 5.5 * scale)) / scale
+            scores_arr = 1.0 / (1.0 + np.exp(-np.clip(z_arr, -15.0, 15.0)))
+        elif (not is_unsup) and row_labels is None and len(logit_arr) >= 20:
+            probs = 1.0 / (1.0 + np.exp(-np.clip(logit_arr, -15.0, 15.0)))
+            rate_raw = float(np.mean(probs > eff_threshold))
+            std_l = float(np.std(logit_arr))
+            med = float(np.median(logit_arr))
+            mad_raw = float(np.median(np.abs(logit_arr - med))) * 1.4826
+            if std_l < 1e-4:
+                scores_arr = np.zeros_like(probs, dtype=np.float64)
+                eff_threshold = 0.5
+            elif (
+                (float(np.min(probs)) > eff_threshold and float(np.max(probs) - np.min(probs)) < 0.25)
+                or (rate_raw > 0.35)
+                or (rate_raw < 0.02 and (float(np.max(logit_arr)) - med) > max(2.6 * mad_raw, 0.25 * std_l))
+            ):
+                mad = max(mad_raw, 0.08 * std_l, 1e-3)
+                scores_arr = 1.0 / (1.0 + np.exp(-np.clip((logit_arr - (med + 2.0 * mad)) / mad, -15.0, 15.0)))
+                eff_threshold = 0.5
+            else:
+                scores_arr = probs
+        else:
+            scores_arr = 1.0 / (1.0 + np.exp(-np.clip(logit_arr, -15.0, 15.0)))
+
+        anomalies = (scores_arr > eff_threshold).astype(int)
+        anomaly_count = int(np.sum(anomalies))
+        has_truth = row_labels is not None and len(row_labels) == len(scores_arr)
+
+        rows_out = []
+        for idx in range(len(scores_arr)):
+            item: Dict[str, Any] = {
+                "index": idx,
+                "start_row": idx,
+                "end_row": min(max(0, len(raw_data) - 1), idx + resolved_ws - 1),
+                "anomaly_score": float(scores_arr[idx]),
+                "is_anomaly": int(anomalies[idx]),
+                "label": "Anomaly" if int(anomalies[idx]) == 1 else "Normal",
+            }
+            if has_truth:
+                t_bin = int(row_labels[idx])
+                item["true_is_anomaly"] = t_bin
+                item["true_label"] = (
+                    row_label_names[idx]
+                    if (row_label_names and idx < len(row_label_names))
+                    else ("Anomaly" if t_bin == 1 else "Normal")
+                )
+                item["correct"] = int(int(anomalies[idx]) == t_bin)
+            rows_out.append(item)
+
+        validation = None
+        if has_truth:
+            yt = np.asarray(row_labels, dtype=int).reshape(-1)
+            yp = anomalies.astype(int).reshape(-1)
+            auc_val = None
+            if len(np.unique(yt)) == 2:
+                try:
+                    auc_val = float(roc_auc_score(yt, scores_arr))
+                except Exception:
+                    auc_val = None
+            validation = {
+                "accuracy": float(accuracy_score(yt, yp)),
+                "f1_score": float(f1_score(yt, yp, zero_division=0)),
+                "precision": float(precision_score(yt, yp, zero_division=0)),
+                "recall": float(recall_score(yt, yp, zero_division=0)),
+                "auc_roc": auc_val,
+            }
+
+        top_anomalies = sorted(rows_out, key=lambda r: r["anomaly_score"], reverse=True)[:15]
+        return {
+            "experiment_id": self.experiment_id,
+            "round": self.current_round,
+            "input_dim": target_dim,
+            "window_size": int(resolved_ws),
+            "input_rows": int(len(raw_data)),
+            "total_windows": int(len(scores_arr)),
+            "anomalies_detected": anomaly_count,
+            "anomaly_rate": float(anomaly_count / max(1, len(scores_arr))),
+            "threshold": eff_threshold,
+            "anomaly_scores_summary": {
+                "min": float(np.min(scores_arr)),
+                "max": float(np.max(scores_arr)),
+                "mean": float(np.mean(scores_arr)),
+                "median": float(np.median(scores_arr)),
+            },
+            "validation": validation,
+            "top_anomalies": top_anomalies,
+            "predictions": rows_out[:200],
+        }
+
+    def _calibrate_post_dp_cls_threshold(self) -> None:
+        """Re-tune scalar classifier cls_threshold on clean server validation data after DP aggregation."""
+        if not self.trainer or getattr(self.trainer, "aggregation_server", None) is None:
+            return
+        val_data = getattr(self.trainer, "validation_data", None)
+        val_labels = getattr(self.trainer, "validation_labels", None)
+        if val_data is None or val_labels is None or len(val_data) < 20:
+            return
+        y_np = np.asarray(val_labels, dtype=int).reshape(-1)
+        if len(y_np) != len(val_data) or len(np.unique(y_np)) < 2:
+            return
+        gm = self.trainer.aggregation_server.get_global_model()
+        if not hasattr(gm, "cls_threshold"):
+            return
+        is_unsup = bool(
+            getattr(gm, "supports_unsupervised", False)
+            and int(getattr(gm, "is_unsupervised", torch.tensor(1)).item()) == 1
+        )
+        if is_unsup:
+            return
+        n_eval = min(len(val_data), 512)
+        x_eval = torch.as_tensor(val_data[:n_eval], dtype=torch.float32)
+        y_eval = y_np[:n_eval]
+        was_training = gm.training
+        gm.eval()
+        qat_state = _suspend_qat(gm)
+        try:
+            logits_list = []
+            with torch.no_grad():
+                for i in range(0, len(x_eval), 64):
+                    logits_list.append(gm(x_eval[i : i + 64]).detach().cpu().numpy().reshape(-1))
+            logits = np.concatenate(logits_list)
+            probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -15.0, 15.0)))
+            cur_thr = float(gm.cls_threshold.item())
+            cur_preds = (probs >= cur_thr).astype(int)
+            pos_total = max(1, int(np.sum(y_eval == 1)))
+            cur_recall = float(np.sum((cur_preds == 1) & (y_eval == 1))) / pos_total
+            cur_tnr = float(np.sum((cur_preds == 0) & (y_eval == 0))) / max(1, int(np.sum(y_eval == 0)))
+            if 0.5 * (cur_recall + cur_tnr) >= 0.75:
+                return
+            cands = np.unique(np.concatenate([
+                np.linspace(0.08, 0.90, 42),
+                np.quantile(probs, np.linspace(0.15, 0.85, 29)),
+            ]))
+            best_thr, best_bal, best_acc = None, -1.0, 0.0
+            for t in cands:
+                preds = (probs >= t).astype(int)
+                tp = int(np.sum((preds == 1) & (y_eval == 1)))
+                fp = int(np.sum((preds == 1) & (y_eval == 0)))
+                fn = int(np.sum((preds == 0) & (y_eval == 1)))
+                tn = int(np.sum((preds == 0) & (y_eval == 0)))
+                acc = (tp + tn) / max(1, len(y_eval))
+                f1 = (2.0 * tp) / max(1, 2 * tp + fp + fn)
+                bal = 0.5 * acc + 0.5 * f1 - 0.02 * abs(float(t) - 0.50)
+                if bal > best_bal:
+                    best_bal, best_thr, best_acc = bal, float(t), acc
+            if best_thr is not None and best_acc >= 0.58:
+                gm.cls_threshold.fill_(best_thr)
+        except Exception as exc:
+            logger.debug("Post-DP cls_threshold calibration skipped: %s", exc)
+        finally:
+            _restore_qat(qat_state)
+            if was_training:
+                gm.train()
 
 
 def _latest(metrics: Optional[List[Dict[str, Any]]], key: str) -> Optional[Any]:
@@ -1749,38 +2026,49 @@ def build_trainer(config: ExperimentConfig, **hooks: Any) -> MainTrainer:
     num_layers = hooks.pop("num_layers", None)
     vocab_size = hooks.pop("vocab_size", None)
     max_positions = hooks.pop("max_positions", None)
+    tf_hidden = hooks.pop("tf_hidden", None)
 
     resolved = ConfigurationSystem.from_dict(config.to_training_config())
     model_config = resolved.get_section("model")
+    data_config = resolved.get_section("data")
     input_dim = 38 if config.dataset == "SMD" else 41
-    # SentryFL's research workflow uses GPT-2 as its only PLM backbone.
-    # Ignore stale caller-supplied backbone values so an old UI/config cannot
-    # silently launch a different research model.
-    model = PLMAnomalyDetector(
+    from sentryfl.models.model_factory import build_model_for_config
+
+    requested_arch = (
+        getattr(config, "model_params", {}).get("model_variant")
+        or getattr(config, "model_type", "autoencoder")
+    )
+    requested_backbone = (
+        getattr(config, "model_params", {}).get("backbone")
+        or model_config.get("name", "gpt2")
+    )
+    window_size = int(data_config.get("window_size", 100) or 100)
+    model, resolved_arch = build_model_for_config(
+        architecture=requested_arch,
         input_dim=input_dim,
         hidden_dim=model_config["hidden_dim"],
-        model_name="gpt2",
-        freeze_backbone=model_config["freeze_backbone"],
+        window_size=window_size,
         dropout=model_config.get("dropout", 0.1),
+        freeze_backbone=model_config["freeze_backbone"],
         init_from_pretrained=init_from_pretrained,
         num_layers=num_layers,
         vocab_size=vocab_size,
         max_positions=max_positions,
+        backbone_name=requested_backbone,
+        dataset=config.dataset,
+        tf_hidden=tf_hidden,
     )
-    # Resolve the on-disk data location. `data_path` is the dataset *root*
-    # (e.g. ./data); the loader expects the dataset-specific dir under it
-    # (./data/SMD/machine-1-1, ./data/NSL-KDD). Historically the raw root was
-    # passed straight through, so SMD looked for ./data/machine-1-1 and failed.
-    # For the demo path we generate synthetic files under ./data/_demo first.
     if getattr(config, "data_source", "synthetic") == "synthetic":
         base_dir = ensure_demo_dataset(config.dataset, os.path.join(config.data_path, "_demo"))
     else:
         base_dir = config.data_path
     resolved_data_path = os.path.join(base_dir, config.dataset)
-    return MainTrainer(
+    trainer = MainTrainer(
         config=resolved,
         model=model,
         data_path=resolved_data_path,
         device=config.device or ("cuda" if torch.cuda.is_available() else "cpu"),
         **hooks,
     )
+    trainer._resolved_architecture = resolved_arch
+    return trainer

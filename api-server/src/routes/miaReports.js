@@ -12,7 +12,7 @@ const axiosClient = require('../utils/axiosClient');
 const { authenticate, requireAdmin } = require('../middleware/authenticate');
 const { validateBody, validateParams, validateQuery } = require('../middleware/validation');
 const { asyncHandler, AppError } = require('../middleware/errorHandler');
-const { getExperiment: getPersistedExperiment } = require('../services/experimentService');
+const { getExperiment: getPersistedExperiment, attachExperimentNames } = require('../services/experimentService');
 const { logAction, AuditActionType } = require('../services/auditService');
 const miaReportService = require('../services/miaReportService');
 const { experimentCache } = require('./experiments');
@@ -199,10 +199,11 @@ router.get(
       limit,
       offset,
     });
+    const enrichedRequests = await attachExperimentNames(requests);
 
     return res.status(200).json({
-      requests,
-      total: requests.length,
+      requests: enrichedRequests,
+      total: enrichedRequests.length,
       timestamp: new Date().toISOString(),
     });
   })

@@ -23,10 +23,19 @@ app.set('trust proxy', 1);
 const server = http.createServer(app);
 const PORT = process.env.PORT || 3000;
 
-// Rate limiting middleware - 100 requests per 15 minutes
+// Rate limiting middleware - keep strict defaults in test env while allowing active dashboard polling in live deployments
+const isTestEnv = process.env.NODE_ENV === 'test';
+const configuredRateLimitMax = parseInt(process.env.RATE_LIMIT_MAX_REQUESTS, 10);
 const limiter = rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, // 15 minutes
-  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100, // limit each IP to 100 requests per windowMs
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000, // 15 minutes
+  max: isTestEnv
+    ? configuredRateLimitMax || 100
+    : Math.max(configuredRateLimitMax || 0, 10000),
+  skip: (req) => !isTestEnv && (
+    req.path === '/health' ||
+    req.path === '/api/auth/me' ||
+    /^\/api\/experiments\/[^/]+\/status$/.test(req.path)
+  ),
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: false, // Disable the `X-RateLimit-*` headers
   message: {

@@ -23,10 +23,12 @@ import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
 import TerminalRoundedIcon from '@mui/icons-material/TerminalRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
 import SecurityRoundedIcon from '@mui/icons-material/SecurityRounded';
+import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded';
 import { fetchFederatedExperiments, selectFederatedExperiments } from '../store/slices/experimentsSlice';
 import { selectCurrentUser } from '../store/slices/authSlice';
 import apiClient from '../api/client';
 import { PageHeader, Panel, StatTile, StatusChip } from '../components/ui';
+import { generateSampleTelemetryCsv, triggerCsvDownload } from '../utils/sampleTelemetry';
 
 const severityColor = (severity) => {
   if (severity === 'HIGH') return 'error';
@@ -48,7 +50,8 @@ const ClientWorkspace = () => {
     }
   }, [searchParams]);
 
-  const activeExperiment = experiments.find((exp) => exp.id === selectedExpId) || experiments[0];
+  const targetExpId = selectedExpId || searchParams.get('experiment') || '';
+  const activeExperiment = experiments.find((exp) => exp.id === targetExpId) || experiments[0];
   const expId = activeExperiment?.id;
 
   const [federatedStatus, setFederatedStatus] = useState(null);
@@ -68,12 +71,23 @@ const ClientWorkspace = () => {
   const [miaNote, setMiaNote] = useState('');
   const [miaRequests, setMiaRequests] = useState([]);
   const [miaReqState, setMiaReqState] = useState({ status: 'idle', message: '' });
+  const [copiedCmd, setCopiedCmd] = useState('');
 
   useEffect(() => {
     if (currentUser?.username) {
       setClientId(currentUser.username);
     }
   }, [currentUser?.username]);
+
+  useEffect(() => {
+    setFederatedStatus(null);
+    setDownloadStatus({ state: 'idle', message: '' });
+    setScriptStatus({ state: 'idle', message: '' });
+    setUploadStatus({ state: 'idle', message: '', details: null });
+    setMiaReqState({ status: 'idle', message: '' });
+    setSelectedFile(null);
+    setCopiedCmd('');
+  }, [expId]);
 
   const loadWorkspaceData = useCallback(async () => {
     dispatch(fetchFederatedExperiments());
@@ -82,7 +96,7 @@ const ClientWorkspace = () => {
         const { data } = await apiClient.get(`/experiments/${expId}/federated-status`, { skipErrorToast: true });
         setFederatedStatus(data);
       } catch {
-        // Non-fatal if Python runner is initializing
+        setFederatedStatus(null);
       }
     }
     try {
@@ -174,6 +188,47 @@ const ClientWorkspace = () => {
   };
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+  const shortExpId = expId ? String(expId).slice(0, 8) : '<EXP>';
+  const effectiveUser = currentUser?.username || 'client1';
+  const baseCli = `python sentryfl_client_${shortExpId}.py --mode finetune --server ${originUrl} --username ${effectiveUser} --password <PASSWORD> --experiment ${expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 5`;
+  const cliCommands = [
+    {
+      key: 'no_stats',
+      label: '# 1. Auto-upload weights only (stats hidden from dashboards — maximum privacy):',
+      cmd: `${baseCli} --no-stats`,
+    },
+    {
+      key: 'share_stats',
+      label: '# 2. Auto-upload weights + share local training loss/accuracy metrics:',
+      cmd: `${baseCli} --share-stats`,
+    },
+    {
+      key: 'no_upload',
+      label: '# 3. Train offline & export .pt update file for manual Step 2 upload:',
+      cmd: `${baseCli} --no-upload`,
+    },
+  ];
+
+  const handleCopyCmd = async (key, cmd) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd);
+      }
+      setCopiedCmd(key);
+      setTimeout(() => setCopiedCmd((prev) => (prev === key ? '' : prev)), 2000);
+    } catch {
+      setCopiedCmd('');
+    }
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const csvText = generateSampleTelemetryCsv(150);
+    triggerCsvDownload('private_telemetry.csv', csvText);
+    setScriptStatus({
+      state: 'success',
+      message: 'Downloaded 150-row private_telemetry.csv (baseline + burst anomaly segment) ready for terminal training.',
+    });
+  };
 
   const handleUpload = async () => {
     if (!expId || !selectedFile) return;
@@ -271,6 +326,8 @@ const ClientWorkspace = () => {
   };
 
   const anyVisibleStats = mySubmissions.some((c) => !c.stats_hidden && (c.loss != null || c.accuracy != null));
+  const expNameById = Object.fromEntries(experiments.map((exp) => [exp.id, exp.name || exp.id]));
+  const isRuntimeUnavailable = activeExperiment?.runtime_available === false;
 
   return (
     <Box>
@@ -316,6 +373,11 @@ const ClientWorkspace = () => {
                 </MenuItem>
               ))}
             </TextField>
+            {isRuntimeUnavailable && (
+              <Alert severity="warning" sx={{ mt: 2 }}>
+                Live Python training runtime for this historical experiment is not currently loaded (e.g., after a container restart). Saved metadata remains visible; create a new experiment or select an active run to download or aggregate live weights.
+              </Alert>
+            )}
           </Panel>
         ) : (
           <Alert severity="info">
@@ -340,12 +402,12 @@ const ClientWorkspace = () => {
               </Alert>
             )}
 
-            <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
+            <Stack direction="row" spacing={1.5} useFlexGap sx={{ flexWrap: 'wrap' }}>
               <Button
                 variant="contained"
                 startIcon={<DownloadRoundedIcon />}
                 onClick={handleDownload}
-                disabled={!activeExperiment || downloadStatus.state === 'loading'}
+                disabled={!activeExperiment || isRuntimeUnavailable || downloadStatus.state === 'loading'}
               >
                 {downloadStatus.state === 'loading' ? 'Preparing Download…' : `Download Global Model (Round ${currentRound})`}
               </Button>
@@ -353,9 +415,17 @@ const ClientWorkspace = () => {
                 variant="outlined"
                 startIcon={<TerminalRoundedIcon />}
                 onClick={handleDownloadClientScript}
-                disabled={!activeExperiment || scriptStatus.state === 'loading'}
+                disabled={!activeExperiment || isRuntimeUnavailable || scriptStatus.state === 'loading'}
               >
                 {scriptStatus.state === 'loading' ? 'Generating…' : 'Download Finetuning Script (.py)'}
+              </Button>
+              <Button
+                variant="outlined"
+                color="secondary"
+                startIcon={<DownloadRoundedIcon />}
+                onClick={handleDownloadSampleCsv}
+              >
+                Download Sample Telemetry (.csv)
               </Button>
             </Stack>
 
@@ -366,20 +436,33 @@ const ClientWorkspace = () => {
                 color: 'grey.100',
                 borderRadius: 1.5,
                 fontFamily: 'monospace',
-                fontSize: '0.85rem',
+                fontSize: '0.82rem',
                 lineHeight: 1.6,
-                overflowX: 'auto',
               }}
             >
-              <div># Weights only (terminal prints everything locally; stats hidden from Client &amp; Admin dashboards):</div>
-              <div style={{ color: '#4ade80' }}>
-                python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --server {originUrl} --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 5 --no-stats
-              </div>
-              <br />
-              <div># Finetune &amp; explicitly share local stats (--share-stats) OR train offline (--no-upload) for Step 2 upload button:</div>
-              <div style={{ color: '#4ade80' }}>
-                python sentryfl_client_{expId ? String(expId).slice(0, 8) : '<EXP>'}.py --mode finetune --server {originUrl} --username {currentUser?.username || 'client1'} --password &lt;PASSWORD&gt; --experiment {expId || '<EXP_ID>'} --data private_telemetry.csv --epochs 5 --no-upload
-              </div>
+              <Stack spacing={1.75}>
+                {cliCommands.map((item) => (
+                  <Box key={item.key}>
+                    <Stack direction="row" spacing={1} sx={{ justifyContent: 'space-between', alignItems: 'center', mb: 0.5 }}>
+                      <Typography component="div" variant="caption" sx={{ color: 'grey.400', fontFamily: 'monospace' }}>
+                        {item.label}
+                      </Typography>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        startIcon={<ContentCopyRoundedIcon />}
+                        onClick={() => handleCopyCmd(item.key, item.cmd)}
+                        sx={{ color: '#93c5fd', borderColor: 'rgba(147,197,253,0.4)', py: 0.2, px: 1, minWidth: 0, textTransform: 'none', flexShrink: 0 }}
+                      >
+                        {copiedCmd === item.key ? 'Copied!' : 'Copy'}
+                      </Button>
+                    </Stack>
+                    <Box sx={{ color: '#4ade80', overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                      {item.cmd}
+                    </Box>
+                  </Box>
+                ))}
+              </Stack>
             </Box>
           </Stack>
         </Panel>
@@ -444,7 +527,7 @@ const ClientWorkspace = () => {
                 variant="contained"
                 color="primary"
                 onClick={handleUpload}
-                disabled={!selectedFile || !expId || uploadStatus.state === 'loading'}
+                disabled={!selectedFile || !expId || isRuntimeUnavailable || uploadStatus.state === 'loading'}
                 sx={{ alignSelf: 'flex-start', mt: 1 }}
                 startIcon={uploadStatus.state === 'loading' ? <CircularProgress size={18} color="inherit" /> : <CheckCircleRoundedIcon />}
               >
@@ -509,7 +592,7 @@ const ClientWorkspace = () => {
                       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' } }}>
                         <Box>
                           <Typography fontWeight={700}>
-                            Experiment {reqItem.mia_report?.experiment_name || reqItem.experiment_id}
+                            Experiment: {reqItem.experiment_name || reqItem.mia_report?.experiment_name || expNameById[reqItem.experiment_id] || reqItem.experiment_id}
                           </Typography>
                           <Typography variant="caption" color="text.secondary">
                             Requested {new Date(reqItem.requested_at).toLocaleString()}

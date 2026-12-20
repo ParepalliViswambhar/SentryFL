@@ -295,7 +295,7 @@ export default function useLiveExperiments(focusedId = null, options = {}) {
     if (!enabled || !token || desiredIds.length === 0) return undefined;
 
     const pollOnce = () => {
-      desiredIdsRef.current.forEach((id) => dispatch(refreshExperimentStatus(id)));
+      desiredIdsRef.current.slice(0, 5).forEach((id) => dispatch(refreshExperimentStatus(id)));
     };
 
     const intervalMs = status === 'connected' ? 15000 : 4000;

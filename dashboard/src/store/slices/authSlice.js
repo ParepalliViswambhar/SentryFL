@@ -12,6 +12,7 @@
 
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import apiClient from '../../api/client';
+import { clearAllNotifications } from './notificationsSlice';
 
 /**
  * @typedef {Object} User
@@ -72,13 +73,14 @@ const removeTokenFromStorage = () => {
  */
 export const login = createAsyncThunk(
   'auth/login',
-  async (credentials, { rejectWithValue }) => {
+  async (credentials, { dispatch, rejectWithValue }) => {
     try {
       const response = await apiClient.post('/auth/login', credentials);
       const { token, user } = response.data;
 
-      // Save token to localStorage
+      // Save token to localStorage and clear any stale pre-login notifications
       saveTokenToStorage(token);
+      dispatch(clearAllNotifications());
 
       return { token, user };
     } catch (error) {
@@ -103,13 +105,14 @@ export const login = createAsyncThunk(
  */
 export const register = createAsyncThunk(
   'auth/register',
-  async (userData, { rejectWithValue }) => {
+  async (userData, { dispatch, rejectWithValue }) => {
     try {
       const response = await apiClient.post('/auth/register', userData);
       const { token, user } = response.data;
       
-      // Save token to localStorage
+      // Save token to localStorage and clear any stale pre-login notifications
       saveTokenToStorage(token);
+      dispatch(clearAllNotifications());
       
       return { token, user };
     } catch (error) {
@@ -137,11 +140,17 @@ export const verifyToken = createAsyncThunk(
       }
       
       // Verify token with backend
-      
-      const response = await apiClient.get('/auth/me');
+      const response = await apiClient.get('/auth/me', { skipErrorToast: true });
       return { token, user: response.data.user };
     } catch (error) {
-      // Remove invalid token
+      const status = error.response?.status;
+      if (status === 429 || (status && status >= 500)) {
+        return rejectWithValue({
+          message: error.response?.data?.message || error.message,
+          preserveToken: true,
+        });
+      }
+      // Remove invalid token only on auth rejection / missing token
       removeTokenFromStorage();
       return rejectWithValue(error.response?.data?.message || error.message);
     }
@@ -275,11 +284,16 @@ const authSlice = createSlice({
         state.error = null;
       })
       .addCase(verifyToken.rejected, (state, action) => {
+        const preserveToken = Boolean(
+          action.payload && typeof action.payload === 'object' && action.payload.preserveToken
+        );
         state.status = 'failed';
-        state.token = null;
-        state.user = null;
-        state.isAuthenticated = false;
-        state.error = action.payload;
+        if (!preserveToken) {
+          state.token = null;
+          state.user = null;
+          state.isAuthenticated = false;
+        }
+        state.error = typeof action.payload === 'object' ? action.payload?.message : action.payload;
       })
 
       // Logout

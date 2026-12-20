@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useDispatch, useSelector } from 'react-redux';
 import {
   Alert,
   Box,
@@ -12,6 +13,7 @@ import {
 import RateReviewRoundedIcon from '@mui/icons-material/RateReviewRounded';
 import RestoreRoundedIcon from '@mui/icons-material/RestoreRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
+import { fetchExperiments, selectAllExperiments } from '../store/slices/experimentsSlice';
 import apiClient from '../api/client';
 import { PageHeader, Panel } from '../components/ui';
 
@@ -22,6 +24,9 @@ const sentimentChip = (sentiment) => {
 };
 
 const AdminFeedback = () => {
+  const dispatch = useDispatch();
+  const experiments = useSelector(selectAllExperiments);
+  const expNameById = Object.fromEntries(experiments.map((exp) => [exp.id, exp.name || exp.id]));
   const [feedback, setFeedback] = useState([]);
   const [filterSentiment, setFilterSentiment] = useState('all');
   const [statusMsg, setStatusMsg] = useState({ state: 'idle', message: '' });
@@ -36,11 +41,13 @@ const AdminFeedback = () => {
   }, []);
 
   useEffect(() => {
+    dispatch(fetchExperiments({ limit: 100 }));
     loadFeedback();
-  }, [loadFeedback]);
+  }, [dispatch, loadFeedback]);
 
   const handleRevertFromFeedback = async (item) => {
     const fallbackTarget = Math.max(0, (item.round_number ?? 1) - 1);
+    const expLabel = expNameById[item.experiment_id] || item.experiment_id;
     setStatusMsg({ state: 'loading', message: '' });
     try {
       const { data } = await apiClient.post(`/experiments/${item.experiment_id}/revert`, {
@@ -49,7 +56,7 @@ const AdminFeedback = () => {
       });
       setStatusMsg({
         state: 'success',
-        message: `Global model ${item.experiment_id} reverted from Round ${data.from_round} to Round ${data.current_round}.`,
+        message: `Global model "${expLabel}" reverted from Round ${data.from_round} to Round ${data.current_round}.`,
       });
       await loadFeedback();
     } catch (err) {
@@ -119,7 +126,7 @@ const AdminFeedback = () => {
                     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' }, mb: 1 }}>
                       <Box>
                         <Typography fontWeight={700}>
-                          {item.username} · Experiment {item.experiment_id}
+                          {item.username} · Experiment: {item.experiment_name || expNameById[item.experiment_id] || item.experiment_id}
                           {item.round_number != null ? ` · Round ${item.round_number}` : ''}
                         </Typography>
                         <Typography variant="caption" color="text.secondary">

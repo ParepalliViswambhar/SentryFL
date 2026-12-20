@@ -6,9 +6,11 @@ converting time-series windows into contextualized representations.
 """
 
 import math
+import numpy as np
 import torch
 import torch.nn as nn
-from typing import Optional
+import torch.nn.functional as F
+from typing import Dict, Optional
 from transformers import AutoModel, AutoConfig
 
 
@@ -71,6 +73,7 @@ class PLMTimeSeriesBackbone(nn.Module):
         num_layers: Optional[int] = None,
         vocab_size: Optional[int] = None,
         max_positions: Optional[int] = None,
+        tf_hidden: Optional[int] = None,
     ):
         """
         Initialize PLM backbone for time-series
@@ -94,23 +97,33 @@ class PLMTimeSeriesBackbone(nn.Module):
         self.input_dim = input_dim
         self.freeze_backbone = freeze_backbone
 
-        # Load pre-trained transformer model if dimension matches (or default);
-        # otherwise use a dimension-matched GPT-2 configuration (or skip HF fetch
-        # when rebuilding an architecture directly from an already-loaded checkpoint).
+        # Load pre-trained transformer model if available (prefer local cache to avoid network stalls).
         loaded_pretrained = False
         if init_from_pretrained:
-            try:
-                cfg = AutoConfig.from_pretrained(model_name)
-                if hidden_dim is None or getattr(cfg, "hidden_size", None) == hidden_dim:
+            for local_only in (True, False):
+                try:
+                    cfg = AutoConfig.from_pretrained(model_name, local_files_only=local_only)
                     self.config = cfg
-                    self.transformer = AutoModel.from_pretrained(model_name)
+                    self.transformer = AutoModel.from_pretrained(
+                        model_name, local_files_only=local_only
+                    )
+                    if num_layers is not None:
+                        if hasattr(self.transformer, "h"):
+                            self.transformer.h = self.transformer.h[: max(1, int(num_layers))]
+                        elif hasattr(self.transformer, "transformer") and hasattr(
+                            self.transformer.transformer, "layer"
+                        ):
+                            self.transformer.transformer.layer = self.transformer.transformer.layer[
+                                : max(1, int(num_layers))
+                            ]
                     loaded_pretrained = True
-            except Exception:
-                pass
+                    break
+                except Exception:
+                    continue
 
         if not loaded_pretrained:
             from transformers import GPT2Config, GPT2Model
-            target_hidden = hidden_dim or 128
+            target_hidden = int(tf_hidden) if tf_hidden is not None else (hidden_dim or 128)
             n_head = 12 if target_hidden == 768 else (
                 4 if target_hidden % 4 == 0 else (2 if target_hidden % 2 == 0 else 1)
             )
@@ -123,10 +136,24 @@ class PLMTimeSeriesBackbone(nn.Module):
             )
             self.transformer = GPT2Model(self.config)
 
+        tf_hidden = int(getattr(self.config, "hidden_size", None) or getattr(self.config, "n_embd", 128))
         # Set hidden dimension from transformer config if not specified
         if hidden_dim is None:
-            hidden_dim = self.config.hidden_size
+            hidden_dim = tf_hidden
         self.hidden_dim = hidden_dim
+
+        # Bridge custom hidden_dim <-> pretrained transformer native dimension cleanly
+        if hidden_dim != tf_hidden:
+            self.dim_in_adapter: Optional[nn.Module] = nn.Linear(hidden_dim, tf_hidden)
+            self.dim_out_adapter: Optional[nn.Module] = nn.Linear(tf_hidden, hidden_dim)
+            if freeze_backbone:
+                # Keep input adapter frozen with orthogonal-like init so FFA-LoRA params remain compact
+                nn.init.orthogonal_(self.dim_in_adapter.weight)
+                for p in self.dim_in_adapter.parameters():
+                    p.requires_grad = False
+        else:
+            self.dim_in_adapter = None
+            self.dim_out_adapter = None
 
         # Freeze transformer parameters if specified
         if freeze_backbone:
@@ -168,6 +195,18 @@ class PLMTimeSeriesBackbone(nn.Module):
         name = self.model_name.lower()
         return any(tag in name for tag in ('bert', 'electra', 'albert'))
 
+    def forward_sequence(self, x: torch.Tensor) -> torch.Tensor:
+        """Return contextualized per-timestep hidden representations [batch, seq_len, hidden_dim]."""
+        x = self.ts_projection(x)
+        if self.use_custom_pe:
+            x = self.positional_encoding(x)
+        if self.dim_in_adapter is not None:
+            x = self.dim_in_adapter(x)
+        seq = self.transformer(inputs_embeds=x).last_hidden_state
+        if self.dim_out_adapter is not None:
+            seq = self.dim_out_adapter(seq)
+        return seq
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Forward pass through PLM backbone
@@ -178,32 +217,10 @@ class PLMTimeSeriesBackbone(nn.Module):
         Returns:
             Contextualized representation [batch, hidden_dim]
         """
-        # Project time-series features to hidden dimension
-        # x: [batch, seq_len, input_dim] -> [batch, seq_len, hidden_dim]
-        x = self.ts_projection(x)
-
-        # Add our own positional encoding ONLY when the transformer does not add
-        # its own. For BERT-style encoders, self.use_custom_pe is False and the
-        # transformer's internal position embeddings provide positional info,
-        # avoiding double-encoding.
-        # x: [batch, seq_len, hidden_dim]
-        if self.use_custom_pe:
-            x = self.positional_encoding(x)
-
-        # Pass through transformer
-        # For BERT-style models, use inputs_embeds parameter
-        outputs = self.transformer(inputs_embeds=x)
-        
-        # Extract [CLS] token representation for BERT-like models
-        # or use mean pooling for other models
+        seq = self.forward_sequence(x)
         if 'bert' in self.model_name.lower():
-            # Use [CLS] token (first token)
-            representation = outputs.last_hidden_state[:, 0, :]
-        else:
-            # Use mean pooling over sequence
-            representation = outputs.last_hidden_state.mean(dim=1)
-        
-        return representation
+            return seq[:, 0, :]
+        return seq.mean(dim=1)
     
     def get_trainable_parameters(self):
         """Return number of trainable parameters"""
@@ -250,7 +267,122 @@ class AnomalyDetectionHead(nn.Module):
         return scores
 
 
-class PLMAnomalyDetector(nn.Module):
+def align_feature_skip(x: torch.Tensor, target_dim: int) -> torch.Tensor:
+    """Pool time-series window and align feature dimension to target_dim with zero extra parameters."""
+    if x.dim() == 2:
+        xp = x
+    elif x.shape[1] > 1:
+        xp = 0.7 * x[:, -1, :] + 0.3 * x.mean(dim=1)
+    else:
+        xp = x[:, -1, :]
+    in_dim = xp.shape[-1]
+    if in_dim == target_dim:
+        return xp
+    if in_dim < target_dim:
+        out = torch.zeros(xp.shape[0], target_dim, device=xp.device, dtype=xp.dtype)
+        out[:, :in_dim] = xp
+        return out
+    return xp[:, :target_dim]
+
+
+class UnsupervisedAnomalyMixin:
+    """Shared calibrated reconstruction-error scoring & threshold adaptation helper."""
+
+    def _init_unsupervised_buffers(
+        self,
+        input_dim: int,
+        supervised_default: bool = False,
+    ) -> None:
+        self.input_dim = int(input_dim)
+        self.supports_unsupervised = True
+        self.register_buffer("channel_err_base", torch.ones(1, self.input_dim) * 0.25)
+        self.register_buffer("normal_score_median", torch.tensor(0.5, dtype=torch.float32))
+        self.register_buffer("normal_score_iqr", torch.tensor(0.5, dtype=torch.float32))
+        self.register_buffer("calibrated_threshold", torch.tensor(3.0, dtype=torch.float32))
+        if not hasattr(self, "cls_threshold"):
+            self.register_buffer("cls_threshold", torch.tensor(0.5, dtype=torch.float32))
+        self.register_buffer(
+            "is_unsupervised",
+            torch.tensor(0 if supervised_default else 1, dtype=torch.int64),
+        )
+
+    def set_supervised_mode(self, enabled: bool) -> None:
+        self.is_unsupervised.fill_(0 if enabled else 1)
+
+    def anomaly_score_per_step(self, x: torch.Tensor) -> torch.Tensor:
+        was_2d = x.dim() == 2
+        if was_2d:
+            x = x.unsqueeze(1)
+        recon = self.reconstruct(x)
+        err = (x - recon).pow(2)
+        base = self.channel_err_base.to(x.device).clamp_min(0.05)
+        rel = err / base.unsqueeze(0)
+        q95 = torch.quantile(rel, 0.95, dim=-1) if rel.shape[-1] > 1 else rel.squeeze(-1)
+        raw_score = 0.6 * rel.mean(dim=-1) + 0.4 * q95
+        med = self.normal_score_median.to(x.device)
+        iqr = self.normal_score_iqr.to(x.device).clamp_min(0.05)
+        norm_score = (raw_score - med) / iqr
+        return norm_score.squeeze(1) if was_2d else norm_score
+
+    def unsupervised_forward_logits(self, x: torch.Tensor) -> torch.Tensor:
+        step_scores = self.anomaly_score_per_step(x)
+        if step_scores.dim() == 2:
+            win_score = 0.4 * step_scores.mean(dim=1) + 0.6 * step_scores.max(dim=1).values
+        else:
+            win_score = step_scores
+        thr = self.calibrated_threshold.to(x.device)
+        return (win_score - thr).clamp(-50.0, 50.0).unsqueeze(-1)
+
+    def compute_unsupervised_loss(self, x: torch.Tensor) -> torch.Tensor:
+        return F.mse_loss(self.reconstruct(x), x)
+
+    @torch.no_grad()
+    def calibrate_from_normal(
+        self,
+        normal_windows: torch.Tensor,
+        quantile_thr: float = 99.0,
+        batch_size: int = 64,
+    ) -> Dict[str, float]:
+        was_training = self.training
+        self.eval()
+        if normal_windows.dim() == 2:
+            normal_windows = normal_windows.unsqueeze(1)
+        errs = []
+        for i in range(0, len(normal_windows), batch_size):
+            xb = normal_windows[i : i + batch_size]
+            rec = self.reconstruct(xb)
+            errs.append((xb - rec).pow(2).reshape(-1, self.input_dim).cpu())
+        all_err = torch.cat(errs, dim=0)
+        ch_q = torch.quantile(all_err, 0.90, dim=0, keepdim=True).clamp_min(0.05)
+        self.channel_err_base.copy_(ch_q.to(self.channel_err_base.device))
+
+        scores = []
+        for i in range(0, len(normal_windows), batch_size):
+            xb = normal_windows[i : i + batch_size]
+            rec = self.reconstruct(xb)
+            rel = (xb - rec).pow(2) / ch_q.to(xb.device).unsqueeze(0)
+            q95 = torch.quantile(rel, 0.95, dim=-1) if rel.shape[-1] > 1 else rel.squeeze(-1)
+            s_step = 0.6 * rel.mean(dim=-1) + 0.4 * q95
+            s_win = (
+                0.4 * s_step.mean(dim=1) + 0.6 * s_step.max(dim=1).values
+                if s_step.shape[1] > 1
+                else s_step.squeeze(1)
+            )
+            scores.append(s_win.cpu())
+        s_all = torch.cat(scores, dim=0).numpy()
+        med = float(np.median(s_all))
+        iqr = max(float(np.percentile(s_all, 75) - np.percentile(s_all, 25)), 0.05)
+        norm_s = (s_all - med) / iqr
+        thr = max(2.5, float(np.percentile(norm_s, quantile_thr)))
+        self.normal_score_median.fill_(med)
+        self.normal_score_iqr.fill_(iqr)
+        self.calibrated_threshold.fill_(thr)
+        if was_training:
+            self.train()
+        return {"median": med, "iqr": iqr, "threshold": thr}
+
+
+class PLMAnomalyDetector(UnsupervisedAnomalyMixin, nn.Module):
     """Complete anomaly detection model combining PLM backbone and detection head"""
     
     def __init__(
@@ -270,6 +402,8 @@ class PLMAnomalyDetector(nn.Module):
         num_layers: Optional[int] = None,
         vocab_size: Optional[int] = None,
         max_positions: Optional[int] = None,
+        use_feature_skip: bool = True,
+        tf_hidden: Optional[int] = None,
     ):
         """
         Initialize complete anomaly detection model
@@ -297,6 +431,7 @@ class PLMAnomalyDetector(nn.Module):
         """
         super().__init__()
         self.peft_method = peft_method
+        self.use_feature_skip = bool(use_feature_skip)
 
         # Initialize backbone
         self.backbone = PLMTimeSeriesBackbone(
@@ -311,6 +446,7 @@ class PLMAnomalyDetector(nn.Module):
             num_layers=num_layers,
             vocab_size=vocab_size,
             max_positions=max_positions,
+            tf_hidden=tf_hidden,
         )
 
         # Initialize detection head
@@ -318,6 +454,18 @@ class PLMAnomalyDetector(nn.Module):
             hidden_dim=self.backbone.hidden_dim,
             dropout=dropout
         )
+
+        # Compact bottleneck reconstruction head for unlabeled time-series (e.g. SMD)
+        self._init_unsupervised_buffers(input_dim=input_dim, supervised_default=True)
+        recon_lat = max(6, min(8, int(input_dim) // 4, self.backbone.hidden_dim // 2))
+        self.recon_head = nn.Sequential(
+            nn.Linear(self.backbone.hidden_dim, recon_lat),
+            nn.GELU(),
+            nn.Linear(recon_lat, int(input_dim)),
+        )
+        # Keep recon_head frozen while supervised mode is active so supervised forward passes
+        # and adapter-only PEFT checks do not see unused trainable parameters.
+        self.recon_head.requires_grad_(False)
 
         # Inject LoRA / FFA-LoRA adapters if requested (v2 parameter-efficiency).
         self.lora_module_names: list = []
@@ -333,6 +481,28 @@ class PLMAnomalyDetector(nn.Module):
                 freeze_A=(peft_method == 'ffa_lora'),
             )
 
+    def set_supervised_mode(self, enabled: bool) -> None:
+        super().set_supervised_mode(enabled)
+        if hasattr(self, "recon_head"):
+            if self.peft_method == "ffa_lora":
+                self.recon_head.requires_grad_(False)
+            else:
+                self.recon_head.requires_grad_(not enabled)
+
+    def reconstruct(self, x: torch.Tensor) -> torch.Tensor:
+        """Causal next-step reconstruction (t-1 -> t) keeps per-step residuals independent."""
+        was_2d = x.dim() == 2
+        x_in = x.unsqueeze(1) if was_2d else x
+        seq = self.backbone.forward_sequence(x_in)
+        if x_in.shape[1] > 1:
+            s = seq[:, :-1, :]
+            s = s - s.mean(dim=1, keepdim=True)
+            pred = self.recon_head(F.normalize(s, dim=-1) * 0.5)
+            rec = torch.cat([x_in[:, :1, :], pred], dim=1)
+        else:
+            rec = self.recon_head(F.normalize(seq, dim=-1) * 0.5)
+        return rec.squeeze(1) if was_2d else rec
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Forward pass through complete model
@@ -343,8 +513,16 @@ class PLMAnomalyDetector(nn.Module):
         Returns:
             Anomaly scores [batch, 1]
         """
-        # Get representation from backbone
+        if int(self.is_unsupervised.item()) == 1:
+            return self.unsupervised_forward_logits(x)
+
+        # Get representation from backbone (optionally preserving normalized input features
+        # across frozen transformer layers so compact DP-clipped heads keep high SNR)
         representation = self.backbone(x)
+        if getattr(self, 'use_feature_skip', False):
+            representation = representation + 3.0 * align_feature_skip(
+                x, self.backbone.hidden_dim
+            )
         
         # Compute anomaly scores
         scores = self.head(representation)

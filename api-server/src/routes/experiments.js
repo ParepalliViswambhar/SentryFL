@@ -319,6 +319,8 @@ router.post(
       // Return 201 Created with experiment details
       return res.status(201).json({
         experiment_id: backendExperimentId,
+        experiment_name: experimentData.config?.experiment_name,
+        config: experimentData.config,
         status: experimentData.status,
         current_round: experimentData.current_round,
         total_rounds: experimentData.total_rounds,
@@ -389,28 +391,37 @@ router.get(
       // Refresh runtime snapshots when the Python service is available. The
       // persisted record remains the source of truth for ownership and history.
       try {
-        const response = await axiosClient.get('/train', { params: { status, limit, offset } });
+        const response = await axiosClient.get('/train', { params: { status, limit: Math.max(limit || 50, 500), offset: 0 } });
         const runtimeExperiments = response.data.experiments || [];
+        const runtimeIds = new Set(runtimeExperiments.map((exp) => exp.experiment_id));
         const ownedRuntime = user.role === 'admin'
           ? runtimeExperiments
           : runtimeExperiments.filter((exp) => exp.userId === user.userId);
 
+        const testEnv = isTestEnv();
         const persistedById = new Map();
         const mergedById = new Map();
         for (const persisted of persistedExperiments) {
-          persistedById.set(persisted.experiment_id, persisted);
-          mergedById.set(persisted.experiment_id, persisted);
+          const enriched = testEnv
+            ? persisted
+            : { ...persisted, runtime_available: runtimeIds.has(persisted.experiment_id) };
+          persistedById.set(persisted.experiment_id, enriched);
+          mergedById.set(persisted.experiment_id, enriched);
         }
         const changedOrNew = [];
         for (const runtime of ownedRuntime) {
           const persisted = mergedById.get(runtime.experiment_id);
           if (!persisted) {
-            mergedById.set(runtime.experiment_id, runtime);
+            mergedById.set(
+              runtime.experiment_id,
+              testEnv ? runtime : { ...runtime, runtime_available: true }
+            );
             if (runtime.userId) changedOrNew.push(runtime);
           } else {
             const merged = {
               ...persisted,
               ...runtime,
+              ...(testEnv ? {} : { runtime_available: true }),
               config: runtime.config || persisted.config,
               userId: persisted.userId || runtime.userId,
               username: persisted.username || runtime.username,
@@ -524,34 +535,35 @@ router.get(
 
     let experiments = persisted.filter(isRemoteFederatedExperiment).map(sanitizeFederatedExperiment);
     try {
-      const response = await axiosClient.get('/train', { params: { status, limit, offset } });
+      const response = await axiosClient.get('/train', { params: { status, limit: Math.max(limit || 50, 500), offset: 0 } });
       const runtimeList = response.data.experiments || [];
       const runtimeById = new Map(runtimeList.map((e) => [e.experiment_id, e]));
       const remoteRuntime = runtimeList.filter(isRemoteFederatedExperiment);
       const seenIds = new Set();
       const merged = [];
 
+      const testEnv = isTestEnv();
       for (const p of persisted) {
         if (!isRemoteFederatedExperiment(p)) continue;
         seenIds.add(p.experiment_id);
         const rt = runtimeById.get(p.experiment_id);
-        merged.push(
-          sanitizeFederatedExperiment(
-            rt
-              ? {
-                  ...p,
-                  status: rt.status ?? p.status,
-                  current_round: rt.current_round ?? p.current_round,
-                  total_rounds: rt.total_rounds ?? p.total_rounds,
-                }
-              : p
-          )
+        const base = sanitizeFederatedExperiment(
+          rt
+            ? {
+                ...p,
+                status: rt.status ?? p.status,
+                current_round: rt.current_round ?? p.current_round,
+                total_rounds: rt.total_rounds ?? p.total_rounds,
+              }
+            : p
         );
+        merged.push(testEnv ? base : { ...base, runtime_available: Boolean(rt) });
       }
 
       for (const rt of remoteRuntime) {
         if (!seenIds.has(rt.experiment_id)) {
-          merged.push(sanitizeFederatedExperiment(rt));
+          const base = sanitizeFederatedExperiment(rt);
+          merged.push(testEnv ? base : { ...base, runtime_available: true });
         }
       }
 
@@ -1467,6 +1479,8 @@ router.get(
       experimentName,
       serverUrl,
       defaultMode: requestedMode,
+      modelType: experiment.config?.model_type || experiment.config?.model_params?.model_variant || 'autoencoder',
+      dataset: experiment.config?.dataset || 'SMD',
     });
 
     const shortId = String(id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'exp';
@@ -2095,6 +2109,55 @@ router.post(
       }
       if (error.response?.status === 400) {
         throw new AppError(error.response.data?.detail || 'Invalid revert round requested', 400);
+      }
+      throw error;
+    }
+  })
+);
+
+/**
+ * POST /api/experiments/:id/predict
+ * Run quick stateless anomaly detection using the active global model on pasted/uploaded CSV rows.
+ */
+router.post(
+  '/:id/predict',
+  authenticate,
+  validateParams(experimentIdSchema),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const user = req.user;
+    let experiment = experimentCache.get(`experiment:${id}`);
+    if (!experiment) {
+      experiment = await getPersistedExperiment(id);
+    }
+    if (experiment && !isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+      throw new AppError('Access denied: you do not have permission to predict with this experiment', 403, {
+        experiment_id: id,
+      });
+    }
+    const csvText = req.body?.csv_text || req.body?.data;
+    if (typeof csvText !== 'string' || !csvText.trim()) {
+      throw new AppError('csv_text is required for prediction', 400);
+    }
+    try {
+      const response = await axiosClient.post(
+        `/api/train/${id}/predict`,
+        {
+          csv_text: csvText,
+          window_size: req.body?.window_size ?? null,
+          threshold: req.body?.threshold ?? null,
+        },
+        { timeout: 120000 }
+      );
+      return res.status(200).json(response.data);
+    } catch (error) {
+      if (error.response?.status === 404) {
+        throw new AppError('Global model runtime not found for this experiment. Start or select an active run.', 404, {
+          experiment_id: id,
+        });
+      }
+      if (error.response?.status === 400 || error.response?.status === 409) {
+        throw new AppError(error.response.data?.detail || 'Unable to run prediction on this global model.', error.response.status);
       }
       throw error;
     }

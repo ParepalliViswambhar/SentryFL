@@ -151,7 +151,8 @@ class QuantizationEngine:
         quantized_layers = 0
         for module in model_copy.modules():
             module.qconfig = None
-            if isinstance(module, nn.Linear):
+            # Exact type check excludes NonDynamicallyQuantizableLinear inside MultiheadAttention
+            if type(module) is nn.Linear:
                 module.qconfig = qconfig
                 quantized_layers += 1
 
@@ -164,6 +165,86 @@ class QuantizationEngine:
             quantized_layers,
         )
         return model_copy
+
+    @staticmethod
+    def calibrate_qat_observers(
+        model: nn.Module,
+        sample_batch: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Sync QAT weight/activation observers so unvisited layers never quantize with scale=1.0."""
+        has_fq = any(
+            hasattr(m, "weight_fake_quant") or hasattr(m, "activation_post_process")
+            for m in model.modules()
+        )
+        if not has_fq:
+            return
+
+        was_training = model.training
+        device = next(model.parameters(), torch.tensor(0.0)).device
+
+        # Sync weight observers to live aggregated weights so small DP updates are not rounded to zero.
+        for module in model.modules():
+            wfq = getattr(module, "weight_fake_quant", None)
+            weight = getattr(module, "weight", None)
+            if wfq is not None and isinstance(weight, torch.Tensor):
+                obs = getattr(wfq, "activation_post_process", None)
+                if obs is not None and hasattr(obs, "reset_min_max_vals"):
+                    obs.reset_min_max_vals()
+                if hasattr(wfq, "enable_observer"):
+                    wfq.enable_observer(True)
+                if hasattr(wfq, "enable_fake_quant"):
+                    wfq.enable_fake_quant(False)
+                with torch.no_grad():
+                    _ = wfq(weight.detach())
+                if hasattr(wfq, "enable_observer"):
+                    wfq.enable_observer(False)
+
+        if isinstance(sample_batch, torch.Tensor) and len(sample_batch) > 0:
+            xb = sample_batch[: min(32, len(sample_batch))].to(device=device, dtype=torch.float32)
+            for mod in model.modules():
+                if hasattr(mod, "activation_post_process") and hasattr(mod, "enable_observer"):
+                    obs = getattr(mod, "activation_post_process", None)
+                    if obs is not None and hasattr(obs, "reset_min_max_vals"):
+                        obs.reset_min_max_vals()
+                    mod.enable_observer(True)
+                    if hasattr(mod, "enable_fake_quant"):
+                        mod.enable_fake_quant(False)
+            model.eval()
+            with torch.no_grad():
+                try:
+                    _ = model(xb)
+                except Exception:
+                    pass
+                if hasattr(model, "reconstruct"):
+                    try:
+                        _ = model.reconstruct(xb)
+                    except Exception:
+                        pass
+            for mod in model.modules():
+                if hasattr(mod, "enable_observer"):
+                    mod.enable_observer(False)
+
+        # Keep fake_quant disabled on conditional branches whose observer was never triggered.
+        for mod in model.modules():
+            if hasattr(mod, "fake_quant_enabled") and hasattr(mod, "activation_post_process"):
+                obs = getattr(mod, "activation_post_process", None)
+                mv = getattr(obs, "min_val", None)
+                xv = getattr(obs, "max_val", None)
+                uninit = (
+                    mv is None
+                    or xv is None
+                    or mv.numel() == 0
+                    or xv.numel() == 0
+                    or bool(
+                        torch.any(~torch.isfinite(mv))
+                        or torch.any(~torch.isfinite(xv))
+                        or torch.any(mv > xv)
+                    )
+                )
+                mod.fake_quant_enabled.fill_(0 if uninit else 1)
+
+        if was_training:
+            model.train()
     
     def calibrate(self, calibration_loader: DataLoader, num_batches: Optional[int] = None):
         """

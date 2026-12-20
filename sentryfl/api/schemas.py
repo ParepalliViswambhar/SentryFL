@@ -10,6 +10,7 @@ class ExperimentConfig(BaseModel):
 
     experiment_id: Optional[str] = None
     dataset: str = Field("SMD", pattern="^(SMD|NSL-KDD)$")
+    model_type: str = Field("autoencoder")
     num_clients: int = Field(20, ge=1)
     clients_per_round: Optional[int] = Field(None, ge=1)
     num_rounds: int = Field(100, ge=1)
@@ -66,14 +67,15 @@ class ExperimentConfig(BaseModel):
             "name": self.experiment_name or result.get("experiment", {}).get("name", "default_experiment"),
             "seed": model_params.get("seed", result.get("experiment", {}).get("seed", 42)),
         })
-        result.setdefault("data", {}).update({
+        data_sec = result.setdefault("data", {})
+        data_sec.update({
             "dataset": self.dataset,
             "data_source": self.data_source,
-        })
-        result.setdefault("data", {}).update({
             "max_train_rows": self.max_train_rows,
             "max_test_rows": self.max_test_rows,
         })
+        if "window_size" not in data_sec:
+            data_sec["window_size"] = 1 if self.dataset == "NSL-KDD" else 16
         result.setdefault("training", {}).update({
             "num_rounds": self.num_rounds,
             "local_epochs": self.local_epochs,

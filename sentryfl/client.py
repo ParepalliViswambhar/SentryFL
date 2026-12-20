@@ -292,6 +292,7 @@ class SentryFLClient:
         stride: int = 1,
         target_dim: Optional[int] = None,
         scaler: Optional[Dict[str, Any]] = None,
+        robust: bool = False,
     ) -> Tuple[torch.Tensor, np.ndarray, Optional[np.ndarray], Optional[List[str]], Dict[str, Any]]:
         """Load local dataset preserving categorical features and optional ground-truth labels."""
         path = Path(data_path)
@@ -401,8 +402,16 @@ class SentryFLClient:
             scaled_raw = raw_aligned.copy()
             if np.any(log_mask):
                 scaled_raw[:, log_mask] = np.log1p(np.maximum(0.0, scaled_raw[:, log_mask]))
-            mean = np.mean(scaled_raw, axis=0)
-            std = np.std(scaled_raw, axis=0)
+            if robust and len(scaled_raw) >= 12:
+                # Median/IQR resist high anomaly burst ratios (e.g., 25%-45% spikes) on unlabeled telemetry
+                mean = np.median(scaled_raw, axis=0)
+                q75, q25 = np.percentile(scaled_raw, [75, 25], axis=0)
+                iqr_std = (q75 - q25) / 1.3489795
+                raw_std = np.std(scaled_raw, axis=0)
+                std = np.where(iqr_std > 1e-6, iqr_std, raw_std)
+            else:
+                mean = np.mean(scaled_raw, axis=0)
+                std = np.std(scaled_raw, axis=0)
         std = np.where(std < 1e-6, 1.0, std)
 
         proc = raw_aligned.copy()

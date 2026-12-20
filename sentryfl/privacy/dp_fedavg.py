@@ -164,7 +164,15 @@ class PRVBudget:
         """Cumulative epsilon spent so far at the given delta."""
         if self.rounds == 0:
             return 0.0
-        return float(self._acct.get_epsilon(delta=delta))
+        try:
+            return float(self._acct.get_epsilon(delta=delta))
+        except RuntimeError:
+            if self.accountant_name == "prv":
+                rdp = RDPAccountant()
+                for _ in range(self.rounds):
+                    rdp.step(noise_multiplier=self.noise_multiplier, sample_rate=self.sample_rate)
+                return float(rdp.get_epsilon(delta=delta))
+            raise
 
     def remaining(self, target_epsilon: float, delta: float) -> float:
         return max(0.0, target_epsilon - self.epsilon(delta))
@@ -223,7 +231,7 @@ def _solve_noise_multiplier_cached(
     # Closed-form subsampled Gaussian estimate avoids Opacus's [0..2000] sweep
     # over tiny sigmas where PRV/RDP numerical summation is slowest and locks the GIL.
     guess = max(
-        0.35,
+        0.2,
         sample_rate * math.sqrt(2.0 * num_rounds * math.log(max(1.25 / target_delta, 2.0))) / target_epsilon,
     )
     try:

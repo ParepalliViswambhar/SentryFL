@@ -36,9 +36,12 @@ class WindowVAE(nn.Module):
 
     def encode(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         hidden = self.encoder(x.flatten(start_dim=1))
-        return self.mu(hidden), self.logvar(hidden)
+        # Prevent float32 exp() overflow under noisy DP updates or large outlier inputs
+        return self.mu(hidden), torch.clamp(self.logvar(hidden), -20.0, 20.0)
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+        if not self.training:
+            return mu
         std = torch.exp(0.5 * logvar)
         return mu + torch.randn_like(std) * std
 

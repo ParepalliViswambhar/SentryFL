@@ -282,7 +282,8 @@ class FederatedClient:
         self,
         local_epochs: int,
         dp_module: Optional[Any] = None,
-        adms_module: Optional[Any] = None
+        adms_module: Optional[Any] = None,
+        total_privacy_epochs: Optional[int] = None,
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
         """
         Perform local training with gradient descent on private data.
@@ -311,13 +312,14 @@ class FederatedClient:
         self.model.train()
         data_loader = self.load_local_data()
         
-        # Setup DP if provided
+        # Setup DP if provided (size noise across total scheduled epochs if multi-round)
         if dp_module is not None and not dp_module.is_attached:
             logger.info("Attaching differential privacy module")
+            privacy_horizon_epochs = max(local_epochs, int(total_privacy_epochs or local_epochs))
             self.model, self.optimizer, data_loader = dp_module.attach_privacy_engine(
                 optimizer=self.optimizer,
                 data_loader=data_loader,
-                epochs=local_epochs
+                epochs=privacy_horizon_epochs,
             )
         
         # Training loop
@@ -331,17 +333,46 @@ class FederatedClient:
             for batch_idx, (batch_x, batch_y) in enumerate(data_loader):
                 batch_x = batch_x.to(self.device)
                 batch_y = batch_y.to(self.device)
-                
+                base_model = getattr(self.model, '_module', self.model)
+
                 # Forward pass
                 self.optimizer.zero_grad()
-                outputs = self.model(batch_x)
-                
-                # Compute loss
-                # Reshape outputs and labels for BCEWithLogitsLoss
-                outputs = outputs.squeeze(-1) if outputs.dim() > 1 else outputs
-                batch_y = batch_y.float()
-                
-                loss = self.criterion(outputs, batch_y)
+                is_unlabeled_normal = (
+                    batch_y.numel() > 0
+                    and bool(torch.all(batch_y == batch_y[0]).item())
+                    and float(batch_y[0].item()) == 0.0
+                )
+
+                if is_unlabeled_normal and getattr(base_model, 'supports_unsupervised', False):
+                    if hasattr(base_model, 'compute_unsupervised_loss'):
+                        loss = base_model.compute_unsupervised_loss(batch_x)
+                    else:
+                        loss = torch.nn.functional.mse_loss(base_model.reconstruct(batch_x), batch_x)
+                elif (
+                    is_unlabeled_normal
+                    and getattr(base_model, 'unsupervised_contrast', False)
+                    and dp_module is None
+                ):
+                    # Self-supervised spike/correlation perturbation contrast avoids
+                    # trivial all-zero collapse when classifiers train on unlabeled data.
+                    logits_n = self.model(batch_x).squeeze(-1)
+                    noise = torch.zeros_like(batch_x)
+                    mask = (torch.rand(batch_x.shape[0], 1, batch_x.shape[-1], device=self.device) < 0.2).float()
+                    spike = (torch.randn_like(batch_x) * 2.5 + 3.0) * mask
+                    logits_a = self.model(batch_x + spike).squeeze(-1)
+                    loss = 0.5 * (
+                        self.criterion(logits_n, torch.full_like(logits_n, 0.04))
+                        + self.criterion(logits_a, torch.full_like(logits_a, 0.96))
+                    )
+                else:
+                    outputs = self.model(batch_x)
+                    # Reshape outputs and labels for BCEWithLogitsLoss with gentle label smoothing
+                    # to reduce extreme logit confidence and lower MIA separability.
+                    outputs = outputs.squeeze(-1) if outputs.dim() > 1 else outputs
+                    batch_y_f = batch_y.float()
+                    if isinstance(self.criterion, torch.nn.BCEWithLogitsLoss) and batch_y_f.min() >= 0.0 and batch_y_f.max() <= 1.0:
+                        batch_y_f = batch_y_f * 0.96 + 0.02
+                    loss = self.criterion(outputs, batch_y_f)
                 
                 # Check for divergence (Requirement 18.4)
                 try:

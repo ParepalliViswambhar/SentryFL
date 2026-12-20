@@ -10,7 +10,7 @@ const Joi = require('joi');
 const { authenticate } = require('../middleware/authenticate');
 const { validateBody, validateQuery } = require('../middleware/validation');
 const { asyncHandler, AppError } = require('../middleware/errorHandler');
-const { getExperiment: getPersistedExperiment } = require('../services/experimentService');
+const { getExperiment: getPersistedExperiment, attachExperimentNames } = require('../services/experimentService');
 const { logAction } = require('../services/auditService');
 const feedbackService = require('../services/feedbackService');
 
@@ -93,10 +93,11 @@ router.get(
       limit,
       offset,
     });
+    const enrichedItems = await attachExperimentNames(items);
 
     return res.status(200).json({
-      feedback: items,
-      total: items.length,
+      feedback: enrichedItems,
+      total: enrichedItems.length,
     });
   })
 );

@@ -152,6 +152,7 @@ const AdminGlobalModels = () => {
   const versions = versionsData?.versions || [];
   const revertHistory = versionsData?.revert_history || [];
   const anyVisibleStats = contributors.some((c) => !c.stats_hidden && (c.loss != null || c.accuracy != null));
+  const isRuntimeUnavailable = selected?.runtime_available === false;
 
   return (
     <Box>
@@ -190,6 +191,12 @@ const AdminGlobalModels = () => {
                 </Alert>
               )}
 
+              {isRuntimeUnavailable && (
+                <Alert severity="warning">
+                  Historical experiment metadata only — the live Python checkpoint runtime is not loaded in memory (e.g., after a container restart). Model download, aggregation, and rollback require an active runtime. You may still delete stale experiments below.
+                </Alert>
+              )}
+
               <TextField
                 select
                 fullWidth
@@ -210,7 +217,7 @@ const AdminGlobalModels = () => {
                   variant="contained"
                   startIcon={<DownloadRoundedIcon />}
                   onClick={handleDownloadModel}
-                  disabled={!expId || actionState.state === 'loading'}
+                  disabled={!expId || isRuntimeUnavailable || actionState.state === 'loading'}
                 >
                   Download Global Model (Round {currentRound})
                 </Button>
@@ -218,7 +225,7 @@ const AdminGlobalModels = () => {
                   variant="outlined"
                   startIcon={<MergeTypeRoundedIcon />}
                   onClick={handleAggregatePending}
-                  disabled={!expId || actionState.state === 'loading'}
+                  disabled={!expId || isRuntimeUnavailable || actionState.state === 'loading'}
                 >
                   Aggregate Queued Updates
                 </Button>

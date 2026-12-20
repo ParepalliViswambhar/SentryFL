@@ -12,7 +12,7 @@ const Joi = require('joi');
 const experimentConfigSchema = Joi.object({
   // Model configuration
   model_type: Joi.string()
-    .valid('lstm', 'autoencoder', 'isolation_forest', 'one_class_svm')
+    .valid('patch_plm', 'gpt2', 'window_vae', 'student_lstm', 'lstm', 'autoencoder', 'isolation_forest', 'one_class_svm')
     .required()
     .description('Type of anomaly detection model'),
 

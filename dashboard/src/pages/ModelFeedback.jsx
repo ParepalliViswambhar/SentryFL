@@ -38,6 +38,7 @@ const ModelFeedback = () => {
 
   const activeExperiment = experiments.find((exp) => exp.id === selectedExpId) || experiments[0];
   const expId = activeExperiment?.id;
+  const expNameById = Object.fromEntries(experiments.map((exp) => [exp.id, exp.name || exp.id]));
 
   const loadFeedback = useCallback(async () => {
     try {
@@ -210,7 +211,7 @@ const ModelFeedback = () => {
                     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' }, mb: 1 }}>
                       <Box>
                         <Typography fontWeight={700}>
-                          Experiment {item.experiment_id} {item.round_number != null ? `· Round ${item.round_number}` : ''}
+                          Experiment: {item.experiment_name || expNameById[item.experiment_id] || item.experiment_id} {item.round_number != null ? `· Round ${item.round_number}` : ''}
                         </Typography>
                         <Typography variant="caption" color="text.secondary">
                           Submitted {new Date(item.created_at).toLocaleString()} {item.rating ? `· Rating ${item.rating}/5` : ''}

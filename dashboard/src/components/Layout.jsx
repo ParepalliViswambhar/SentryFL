@@ -9,7 +9,7 @@
  * actually running.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
 import { useSelector, useDispatch } from 'react-redux';
 import { selectCurrentUser, logout } from '../store/slices/authSlice';
@@ -49,7 +49,7 @@ import NotificationsIcon from '@mui/icons-material/Notifications';
 import NotificationHistory from './NotificationHistory';
 import { ColorModeToggle } from '../theme/ColorModeContext';
 import { ConnectionPill, LiveDot } from './ui';
-import { selectActiveExperiments } from '../store/slices/experimentsSlice';
+import { fetchExperiments, selectActiveExperiments, selectAllExperiments } from '../store/slices/experimentsSlice';
 import { progressOf, roundsOf, statusMeta } from '../utils/status';
 import { getEffectiveRole } from '../utils/tokenUtils';
 import useLiveExperiments from '../hooks/useLiveExperiments';
@@ -124,8 +124,15 @@ const Layout = () => {
   const pageTitle = useMemo(() => titleFor(location.pathname), [location.pathname]);
   const effectiveRole = getEffectiveRole(currentUser);
   const isAdminView = effectiveRole === 'admin' || !effectiveRole;
+  const allExperiments = useSelector(selectAllExperiments);
   const runningCount = isAdminView ? activeExperiments.filter((exp) => exp.status === 'running').length : 0;
   const navItems = isAdminView ? ADMIN_NAV_ITEMS : CLIENT_NAV_ITEMS;
+
+  useEffect(() => {
+    if (isAdminView && allExperiments.length === 0) {
+      dispatch(fetchExperiments({ limit: 50 }));
+    }
+  }, [dispatch, isAdminView, allExperiments.length]);
 
   const drawerContent = (
     <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%' }}>

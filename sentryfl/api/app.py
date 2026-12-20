@@ -560,6 +560,31 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _sanitize_for_json(result)
 
+    @router.post("/train/{experiment_id}/predict")
+    async def predict_with_global_model(experiment_id: str, request: Request):
+        """Run stateless local-test inference against the active global model."""
+        runner = _get_runner(runners, experiment_id)
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+        csv_text = body.get("csv_text") or body.get("data")
+        if not isinstance(csv_text, str) or not csv_text.strip():
+            raise HTTPException(status_code=400, detail="csv_text is required")
+        try:
+            result = await asyncio.to_thread(
+                runner.predict_csv_data,
+                csv_text=csv_text,
+                window_size=body.get("window_size"),
+                threshold=body.get("threshold"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _cleanup_after_runner_use(runners, runner, experiment_id)
+        return _sanitize_for_json(result)
+
     @router.get("/health")
     async def health_check():
         return {"status": "healthy", "active_experiments": len(runners), "version": "1.0.0"}

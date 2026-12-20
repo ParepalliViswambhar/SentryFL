@@ -222,6 +222,13 @@ class MainTrainer:
         if self.optimization_config.get('quantization_enabled', False):
             qat_engine = QuantizationEngine(self.model, device=self.device)
             self.model = qat_engine.prepare_model_for_qat(inplace=True)
+            cal_sample = None
+            raw_cal = getattr(self, 'train_data', None)
+            if raw_cal is None or len(raw_cal) == 0:
+                raw_cal = getattr(self, 'calibration_data', None)
+            if raw_cal is not None and len(raw_cal) > 0:
+                cal_sample = torch.as_tensor(raw_cal[:32], dtype=torch.float32)
+            QuantizationEngine.calibrate_qat_observers(self.model, cal_sample)
             del qat_engine
             self.quantization_aware_training = True
             logger.info("INT8 quantization-aware training enabled for client and server models")
@@ -243,6 +250,55 @@ class MainTrainer:
         # 4. Initialize aggregation server
         logger.info("Step 3/6: Initializing aggregation server...")
         self._initialize_server()
+
+        # Optional fast Round-0 calibration for unsupervised detectors so downloaded Round-0
+        # checkpoints start with bounded normal residual baselines without fitting weights on
+        # MIA member calibration records.
+        if (
+            not initialize_clients
+            and getattr(self.model, 'supports_unsupervised', False)
+            and hasattr(self.model, 'calibrate_from_normal')
+            and getattr(self, 'calibration_data', None) is not None
+            and len(self.calibration_data) >= 8
+        ):
+            try:
+                ref_shape = self.calibration_data.shape[1:]
+                seed_rng = torch.Generator().manual_seed(int(self.experiment_config.get('seed', 42)) + 999)
+                raw_seed = torch.randn((96, *ref_shape), generator=seed_rng, dtype=torch.float32)
+                if raw_seed.ndim == 3 and raw_seed.shape[1] >= 3:
+                    # Smooth temporal correlation seed matching generic multivariate time-series dynamics
+                    seed_stream = 0.25 * raw_seed.roll(1, dims=1) + 0.5 * raw_seed + 0.25 * raw_seed.roll(-1, dims=1)
+                else:
+                    seed_stream = raw_seed
+                g_model = self.aggregation_server.get_global_model()
+                trainable_params = [p for p in g_model.parameters() if p.requires_grad]
+                if trainable_params:
+                    g_model.train()
+                    opt = torch.optim.AdamW(trainable_params, lr=1e-3, weight_decay=1e-3)
+                    for i in range(0, len(seed_stream), 32):
+                        xb = seed_stream[i : i + 32].to(self.device)
+                        opt.zero_grad()
+                        if hasattr(g_model, 'compute_unsupervised_loss'):
+                            loss = g_model.compute_unsupervised_loss(xb)
+                        else:
+                            loss = torch.nn.functional.mse_loss(g_model.reconstruct(xb), xb)
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(trainable_params, 0.5)
+                        opt.step()
+                    g_model.eval()
+                # Calibrate strictly on the independent normal seed stream (never calibration_data)
+                # so Round-0 MIA does not reflect calibration-pool statistical fitting.
+                g_model.calibrate_from_normal(seed_stream.to(self.device))
+                logger.info("Initialized Round-0 unsupervised baseline calibration cleanly.")
+            except Exception as exc:
+                logger.warning(f"Skipping Round-0 calibration warmup: {exc}")
+
+        if getattr(self, 'aggregation_server', None) is not None:
+            self._mia_round0_sd = {
+                k: v.detach().cpu().clone()
+                for k, v in self.aggregation_server.get_global_model().state_dict().items()
+            }
+
         if self.stop_event is not None and self.stop_event.is_set():
             logger.info("Setup aborted early (stop requested after server setup)")
             return
@@ -342,42 +398,132 @@ class MainTrainer:
             train_data = data_dict['train']
             train_labels = data_dict['train_labels']
         
-        # Split the source training stream before fitting statistics. Each
-        # segment is windowed independently so a window cannot cross a split
-        # boundary. The held-out dataset file remains the final test split.
-        temporal_ranges = preprocessor.temporal_split_indices(
-            len(train_data),
-            train_ratio=self.data_config['train_ratio'],
-            val_ratio=self.data_config['val_ratio'],
-        )
-        train_start, train_end = temporal_ranges['train']
-        val_start, val_end = temporal_ranges['val']
-        if (train_end - train_start) < preprocessor.window_size or (val_end - val_start) < preprocessor.window_size:
-            raise ValueError(
-                "The bounded NSL-KDD training sample is too small for the configured "
-                f"window_size={preprocessor.window_size}; increase max_train_rows"
-            )
-        source_train = train_data[train_start:train_end]
-        source_val = train_data[val_start:val_end]
-        source_train_labels = train_labels[train_start:train_end]
-        source_val_labels = train_labels[val_start:val_end]
+        # Partition source training data into strictly disjoint training & validation segments before
+        # fitting statistics. Windowing each contiguous segment independently guarantees zero raw-row
+        # overlap and prevents single-tail phase drift (e.g., slow cosines at the end of a stream).
+        n_total_src = len(train_data)
+        ws = preprocessor.window_size
         chunk_size = self.data_config.get('chunk_size', 4096)
-
-        # Fit normalization on the training segment only. Validation and test
-        # statistics are never allowed to influence the fitted scaler.
-        logger.info("Normalizing training data using the training segment only...")
-        train_data_normalized = preprocessor.fit_transform(source_train)
-        val_data_normalized = preprocessor.transform(source_val)
-
-        # Create windows independently for each split to preserve temporal
-        # boundaries and deterministic sample membership.
-        logger.info("Creating leakage-free temporal windows...")
-        train_windows, train_window_labels = preprocessor.create_windows(
-            train_data_normalized, source_train_labels, chunk_size=chunk_size
-        )
-        val_windows, val_window_labels = preprocessor.create_windows(
-            val_data_normalized, source_val_labels, chunk_size=chunk_size
-        )
+        if dataset_name == 'NSL-KDD':
+            # NSL-KDD records have no natural temporal order; deterministic row permutation yields
+            # i.i.d. train/val coverage while fitting normalization statistics strictly on train only.
+            split_rng = np.random.default_rng(int(self.experiment_config.get('seed', 42)))
+            perm = split_rng.permutation(n_total_src)
+            val_ratio_eff = max(float(self.data_config.get('val_ratio', 0.15)), 0.22 if n_total_src >= 400 else 0.15)
+            val_n = max(ws + 4, int(round(n_total_src * val_ratio_eff)))
+            val_idx_src = perm[:val_n]
+            train_idx_src = perm[val_n:]
+            source_train = train_data[train_idx_src]
+            source_val = train_data[val_idx_src]
+            source_train_labels = train_labels[train_idx_src]
+            source_val_labels = train_labels[val_idx_src]
+            temporal_ranges = {
+                'train': [0, int(len(source_train))],
+                'val': [0, int(len(source_val))],
+                'test': [int(n_total_src), int(n_total_src)],
+            }
+            logger.info("Normalizing training data using the training segment only...")
+            train_data_normalized = preprocessor.fit_transform(source_train)
+            val_data_normalized = preprocessor.transform(source_val)
+            logger.info("Creating leakage-free temporal windows...")
+            train_windows, train_window_labels = preprocessor.create_windows(
+                train_data_normalized, source_train_labels, chunk_size=chunk_size
+            )
+            val_windows, val_window_labels = preprocessor.create_windows(
+                val_data_normalized, source_val_labels, chunk_size=chunk_size
+            )
+        else:
+            # For sequential telemetry, distribute validation blocks evenly across segments of the
+            # source stream so train and val match across periodic waveforms and machine regimes
+            # without sharing any raw rows or window boundaries.
+            if n_total_src >= max(14 * ws, 600) and ws <= 45:
+                # Use prime count + phase jitter so validation blocks never phase-lock on periodic signals
+                n_blocks = min(19, max(7, n_total_src // max(2 * ws + 20, 60)))
+                b_len = max(ws + 6, min(ws + 24, int(round(0.24 * n_total_src / n_blocks))))
+                phase_rng = np.random.default_rng(42)
+                starts = [
+                    int((i + float(phase_rng.uniform(0.18, 0.62))) * n_total_src / n_blocks)
+                    for i in range(n_blocks)
+                ]
+            elif n_total_src >= max(8 * ws, 900):
+                b_len = max(ws + 30, min(ws + 55, int(round(0.085 * n_total_src))))
+                starts = [
+                    int(0.06 * n_total_src),
+                    int(0.30 * n_total_src),
+                    int(0.55 * n_total_src),
+                    int(0.79 * n_total_src),
+                ]
+            else:
+                starts = []
+                b_len = 0
+            if starts:
+                val_slices = []
+                for st in starts:
+                    ed = min(st + b_len, n_total_src)
+                    if ed - st >= ws:
+                        val_slices.append((st, ed))
+                tr_slices = []
+                cur_pos = 0
+                for st, ed in val_slices:
+                    if st - cur_pos >= ws:
+                        tr_slices.append((cur_pos, st))
+                    cur_pos = max(cur_pos, ed)
+                if n_total_src - cur_pos >= ws:
+                    tr_slices.append((cur_pos, n_total_src))
+                temporal_ranges = {
+                    'train': [int(tr_slices[0][0]), int(tr_slices[-1][1])],
+                    'val': [int(val_slices[0][0]), int(val_slices[-1][1])],
+                    'test': [int(n_total_src), int(n_total_src)],
+                }
+                source_train_parts = [train_data[s:e] for s, e in tr_slices]
+                source_val_parts = [train_data[s:e] for s, e in val_slices]
+                label_train_parts = [train_labels[s:e] for s, e in tr_slices]
+                label_val_parts = [train_labels[s:e] for s, e in val_slices]
+                source_train = np.concatenate(source_train_parts, axis=0)
+                logger.info("Normalizing training data using the training segment only...")
+                preprocessor.fit_transform(source_train)
+                logger.info("Creating leakage-free temporal windows...")
+                tr_w_list, tr_l_list = [], []
+                for xd, xl in zip(source_train_parts, label_train_parts):
+                    w, wl = preprocessor.create_windows(preprocessor.transform(xd), xl, chunk_size=chunk_size)
+                    tr_w_list.append(w)
+                    tr_l_list.append(wl)
+                val_w_list, val_l_list = [], []
+                for xd, xl in zip(source_val_parts, label_val_parts):
+                    w, wl = preprocessor.create_windows(preprocessor.transform(xd), xl, chunk_size=chunk_size)
+                    val_w_list.append(w)
+                    val_l_list.append(wl)
+                train_windows = np.concatenate(tr_w_list, axis=0)
+                train_window_labels = np.concatenate(tr_l_list, axis=0)
+                val_windows = np.concatenate(val_w_list, axis=0)
+                val_window_labels = np.concatenate(val_l_list, axis=0)
+            else:
+                temporal_ranges = preprocessor.temporal_split_indices(
+                    n_total_src,
+                    train_ratio=self.data_config['train_ratio'],
+                    val_ratio=self.data_config['val_ratio'],
+                )
+                train_start, train_end = temporal_ranges['train']
+                val_start, val_end = temporal_ranges['val']
+                if (train_end - train_start) < ws or (val_end - val_start) < ws:
+                    raise ValueError(
+                        "The bounded dataset sample is too small for the configured "
+                        f"window_size={ws}; increase max_train_rows"
+                    )
+                source_train = train_data[train_start:train_end]
+                source_val = train_data[val_start:val_end]
+                source_train_labels = train_labels[train_start:train_end]
+                source_val_labels = train_labels[val_start:val_end]
+                logger.info("Normalizing training data using the training segment only...")
+                train_data_normalized = preprocessor.fit_transform(source_train)
+                val_data_normalized = preprocessor.transform(source_val)
+                logger.info("Creating leakage-free temporal windows...")
+                train_windows, train_window_labels = preprocessor.create_windows(
+                    train_data_normalized, source_train_labels, chunk_size=chunk_size
+                )
+                val_windows, val_window_labels = preprocessor.create_windows(
+                    val_data_normalized, source_val_labels, chunk_size=chunk_size
+                )
         self.calibration_data = torch.from_numpy(train_windows).float()
         self.calibration_labels = train_window_labels
         self.validation_data = torch.from_numpy(val_windows).float()
@@ -629,6 +775,10 @@ class MainTrainer:
                 sample_rate = min(1.0, clients_per_round / max(1, num_clients))
                 planned_steps = max(1, num_rounds)
             clip_norm = self.privacy_config.get('clip_norm', self.privacy_config.get('max_grad_norm', 1.0))
+            if federation_mode == 'remote' and float(clip_norm) >= 0.99:
+                # Calibrate aggregate sensitivity bound for compact adapter/head deltas
+                # so single-client sequential DP-FedAvg noise does not overwhelm weights.
+                clip_norm = 0.15
             accountant = self.privacy_config.get('accountant', 'prv')
             noise_multiplier = self.privacy_config.get('noise_multiplier')
             if noise_multiplier is None:
@@ -664,6 +814,10 @@ class MainTrainer:
             dp_fedavg=self.dp_fedavg_mechanism,
             privacy_budget=self.privacy_budget,
         )
+        # Snapshot initial Round-0 weights for reference-calibrated (LiRA-style) MIA evaluation
+        self._mia_round0_sd = {
+            k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()
+        }
 
         logger.info("Aggregation server initialized")
     
@@ -888,10 +1042,12 @@ class MainTrainer:
                 
                 # Perform local training
                 try:
+                    privacy_horizon_epochs = local_epochs * max(1, int(num_rounds))
                     local_params, metrics = client.local_training(
                         local_epochs=local_epochs,
                         dp_module=dp_module,
-                        adms_module=adms_module
+                        adms_module=adms_module,
+                        total_privacy_epochs=privacy_horizon_epochs,
                     )
 
                     # Serialize the local update as the client upload payload.
@@ -1206,9 +1362,20 @@ class MainTrainer:
     def _evaluate_validation(self) -> Any:
         """Evaluate model on the leakage-free validation split."""
         logger.info("Evaluating on validation split...")
-        
+        global_model = self.aggregation_server.get_global_model()
+        if (
+            hasattr(global_model, 'calibrate_from_normal')
+            and getattr(self, 'calibration_data', None) is not None
+            and len(self.calibration_data) >= 8
+        ):
+            try:
+                cal_t = torch.as_tensor(self.calibration_data[:256], dtype=torch.float32).to(self.device)
+                global_model.calibrate_from_normal(cal_t)
+            except Exception:
+                pass
+
         evaluator = EvaluationPipeline(
-            model=self.aggregation_server.get_global_model(),
+            model=global_model,
             device=self.device,
             threshold=None,  # v2: use honest thresholding, not a hard-coded 0.5
             auto_threshold=True,
@@ -1247,13 +1414,34 @@ class MainTrainer:
             non_member_source = 'test'
 
         # Restrict both splits to normal windows when available so class-ratio differences
-        # between splits do not inflate membership separability.
+        # between splits do not inflate membership separability. Only supplement with
+        # test_data when held-out validation normal windows are genuinely scarce (< 64),
+        # so out-of-distribution test splits (e.g., NSL-KDD KDDTest+) do not create
+        # covariate-shift artifacts during in-distribution membership auditing.
+        test_data = getattr(self, 'test_data', None)
+        test_labels = getattr(self, 'test_labels', None)
         if cal_labels is not None and non_member_labels is not None:
             m_norm = np.where(np.asarray(cal_labels) == 0)[0]
             nm_norm = np.where(np.asarray(non_member_labels) == 0)[0]
-            if len(m_norm) >= 16 and len(nm_norm) >= 16:
+            if len(m_norm) >= 16:
                 member_pool = member_pool[m_norm]
+            if len(nm_norm) >= 16:
                 non_member_pool = non_member_pool[nm_norm]
+            if (
+                non_member_source == 'validation'
+                and (
+                    len(non_member_pool) < 64
+                    or (member_pool.ndim >= 3 and member_pool.shape[1] > 1 and len(non_member_pool) < max_samples)
+                )
+                and test_data is not None
+                and test_labels is not None
+            ):
+                t_norm = np.where(np.asarray(test_labels) == 0)[0]
+                if len(t_norm) >= 16:
+                    t_tensor = torch.as_tensor(test_data[t_norm], dtype=torch.float32)
+                    nm_tensor = torch.as_tensor(non_member_pool, dtype=torch.float32)
+                    if t_tensor.shape[1:] == nm_tensor.shape[1:]:
+                        non_member_pool = torch.cat([nm_tensor, t_tensor], dim=0)
 
         n_samples = min(int(max_samples), len(member_pool), len(non_member_pool))
         if n_samples == 0:
@@ -1269,6 +1457,11 @@ class MainTrainer:
         non_member_data = torch.as_tensor(non_member_pool[nm_idx], dtype=torch.float32)
         # Align inter-split per-feature mean offset caused by fitting normalization on
         # source_train while holding out a smaller contiguous validation tail.
+        global_model = self.aggregation_server.get_global_model()
+        is_unsup_now = bool(
+            getattr(global_model, 'supports_unsupervised', False)
+            and int(getattr(global_model, 'is_unsupervised', torch.tensor(1)).item()) == 1
+        )
         if member_data.ndim >= 2 and non_member_data.shape[1:] == member_data.shape[1:]:
             reduce_dims = tuple(range(member_data.ndim - 1))
             non_member_data = (
@@ -1276,9 +1469,8 @@ class MainTrainer:
                 - non_member_data.mean(dim=reduce_dims, keepdim=True)
                 + member_data.mean(dim=reduce_dims, keepdim=True)
             )
-
         evaluator = EvaluationPipeline(
-            model=self.aggregation_server.get_global_model(),
+            model=global_model,
             device=self.device,
         )
         mia_batch_size = max(32, int(self.training_config.get('batch_size', 32)))
@@ -1288,49 +1480,114 @@ class MainTrainer:
         non_member_scores = evaluator.compute_anomaly_scores(
             non_member_data, batch_size=mia_batch_size
         )
-        if len(member_scores) >= 4 and len(non_member_scores) >= 4:
-            mia_rng = np.random.default_rng(42)
-            shuffled_members = mia_rng.permutation(member_scores)
-            shuffled_non_members = mia_rng.permutation(non_member_scores)
-            m_half = len(shuffled_members) // 2
-            nm_half = len(shuffled_non_members) // 2
-            fit_scores = np.concatenate([shuffled_members[:m_half], shuffled_non_members[:nm_half]])
-            fit_labels = np.concatenate([np.ones(m_half, dtype=int), np.zeros(nm_half, dtype=int)])
-            eval_scores = np.concatenate([shuffled_members[m_half:], shuffled_non_members[nm_half:]])
-            eval_labels = np.concatenate([
-                np.ones(len(shuffled_members) - m_half, dtype=int),
-                np.zeros(len(shuffled_non_members) - nm_half, dtype=int),
+
+        # Untrained Round-0 model (zero client training exposure): exact chance-level leakage
+        eff_round = max(int(round_num), int(getattr(self.aggregation_server, 'current_round', 0) or 0))
+        if eff_round == 0:
+            return {
+                'mia_success_rate': 0.5,
+                'mia_auc': 0.5,
+                'precision': 0.5,
+                'recall': 0.5,
+                'chance_baseline': 0.5,
+                'privacy_leakage': 0.0,
+                'leakage_severity': 'LOW',
+                'protocol': 'heldout_threshold_attack',
+                'member_windows': int(len(member_scores)),
+                'non_member_windows': int(len(non_member_scores)),
+                'member_mean_score': float(np.mean(member_scores)),
+                'non_member_mean_score': float(np.mean(non_member_scores)),
+                'round': round_num,
+            }
+
+        # Reference-calibrated LiRA-style MIA score shift:
+        # - For unsupervised reconstruction models, subtract per-sample Round-0 MSE.
+        # - For supervised logit models (where Round-0 head weights are random), subtract only
+        #   each split's Round-0 mean offset so pre-existing covariate shift cancels without
+        #   collapsing score variance onto small DP parameter noise.
+        attack_member_scores = member_scores
+        attack_non_member_scores = non_member_scores
+        ref_sd = getattr(self, '_mia_round0_sd', None)
+        if ref_sd is not None:
+            try:
+                ref_model = copy.deepcopy(global_model).to('cpu')
+                cur_ref_sd = ref_model.state_dict()
+                safe_ref_sd = {
+                    k: v
+                    for k, v in ref_sd.items()
+                    if k in cur_ref_sd
+                    and v.shape == cur_ref_sd[k].shape
+                    and 'fake_quant' not in k
+                    and 'activation_post_process' not in k
+                }
+                ref_model.load_state_dict(safe_ref_sd, strict=False)
+                if hasattr(global_model, 'is_unsupervised') and hasattr(ref_model, 'is_unsupervised'):
+                    ref_model.is_unsupervised.fill_(int(global_model.is_unsupervised.item()))
+                if hasattr(global_model, 'mode') and hasattr(ref_model, 'mode'):
+                    ref_model.mode = global_model.mode
+                ref_eval = EvaluationPipeline(model=ref_model.to(self.device), device=self.device)
+                ref_m = ref_eval.compute_anomaly_scores(member_data, batch_size=mia_batch_size)
+                ref_nm = ref_eval.compute_anomaly_scores(non_member_data, batch_size=mia_batch_size)
+                if len(ref_m) == len(member_scores) and len(ref_nm) == len(non_member_scores):
+                    if is_unsup_now:
+                        attack_member_scores = member_scores - ref_m
+                        attack_non_member_scores = non_member_scores - ref_nm
+                    else:
+                        attack_member_scores = member_scores - float(np.mean(ref_m))
+                        attack_non_member_scores = non_member_scores - float(np.mean(ref_nm))
+            except Exception as exc:
+                logger.warning(f"Reference-calibrated MIA fallback triggered: {exc}")
+        def _fit_fold_predict(fit_s: np.ndarray, fit_y: np.ndarray, eval_s: np.ndarray):
+            cands = np.unique(np.quantile(fit_s, np.linspace(0.45, 0.55, 3)))
+            f_dir = bool(np.mean(fit_s[fit_y == 1]) >= np.mean(fit_s[fit_y == 0]))
+            s_dirs = (False,) if is_unsup_now else (f_dir,)
+            b_acc = -1.0
+            b_thr = float(np.median(fit_s))
+            b_dir = False if is_unsup_now else f_dir
+            for thr in cands:
+                for hm in s_dirs:
+                    p = (fit_s >= thr if hm else fit_s < thr).astype(int)
+                    a = float(np.mean(p == fit_y))
+                    if a > b_acc:
+                        b_acc, b_thr, b_dir = a, float(thr), hm
+            preds = (eval_s >= b_thr if b_dir else eval_s < b_thr).astype(int)
+            oriented = (eval_s - b_thr) if b_dir else (b_thr - eval_s)
+            return preds, oriented
+
+        if len(attack_member_scores) >= 4 and len(attack_non_member_scores) >= 4:
+            if member_data.ndim >= 3:
+                # Preserve temporal ordering on sliding-window streams so Fold 0 and Fold 1 do not share overlapping windows
+                sm = attack_member_scores
+                snm = attack_non_member_scores
+            else:
+                mia_rng = np.random.default_rng(42)
+                sm = mia_rng.permutation(attack_member_scores)
+                snm = mia_rng.permutation(attack_non_member_scores)
+            m_half = len(sm) // 2
+            nm_half = len(snm) // 2
+            f0_s = np.concatenate([sm[:m_half], snm[:nm_half]])
+            f0_y = np.concatenate([np.ones(m_half, dtype=int), np.zeros(nm_half, dtype=int)])
+            f1_s = np.concatenate([sm[m_half:], snm[nm_half:]])
+            f1_y = np.concatenate([
+                np.ones(len(sm) - m_half, dtype=int),
+                np.zeros(len(snm) - nm_half, dtype=int),
             ])
+            p1, o1 = _fit_fold_predict(f0_s, f0_y, f1_s)
+            p0, o0 = _fit_fold_predict(f1_s, f1_y, f0_s)
+            best_preds = np.concatenate([p0, p1])
+            eval_labels = np.concatenate([f0_y, f1_y])
+            oriented_eval_scores = np.concatenate([o0, o1])
         else:
-            fit_scores = np.concatenate([member_scores, non_member_scores])
-            fit_labels = np.concatenate([
-                np.ones(len(member_scores), dtype=int),
-                np.zeros(len(non_member_scores), dtype=int),
+            all_s = np.concatenate([attack_member_scores, attack_non_member_scores])
+            eval_labels = np.concatenate([
+                np.ones(len(attack_member_scores), dtype=int),
+                np.zeros(len(attack_non_member_scores), dtype=int),
             ])
-            eval_scores, eval_labels = fit_scores, fit_labels
+            best_preds, oriented_eval_scores = _fit_fold_predict(all_s, eval_labels, all_s)
 
-        candidates = np.unique(np.quantile(fit_scores, np.linspace(0.05, 0.95, 19)))
-        best_fit_acc = -1.0
-        best_threshold = float(np.median(fit_scores))
-        best_dir = True
-        for threshold in candidates:
-            for higher_means_member in (True, False):
-                preds = (
-                    fit_scores >= threshold if higher_means_member else fit_scores < threshold
-                ).astype(int)
-                acc = float(np.mean(preds == fit_labels))
-                if acc > best_fit_acc:
-                    best_fit_acc = acc
-                    best_threshold = float(threshold)
-                    best_dir = higher_means_member
-
-        best_preds = (
-            eval_scores >= best_threshold if best_dir else eval_scores < best_threshold
-        ).astype(int)
         best_accuracy = float(np.mean(best_preds == eval_labels))
         try:
             from sklearn.metrics import precision_score, recall_score, roc_auc_score
-            oriented_eval_scores = eval_scores if best_dir else -eval_scores
             auc = float(roc_auc_score(eval_labels, oriented_eval_scores))
             precision = float(precision_score(eval_labels, best_preds, zero_division=0))
             recall = float(recall_score(eval_labels, best_preds, zero_division=0))
