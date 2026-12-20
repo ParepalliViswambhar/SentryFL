@@ -281,7 +281,7 @@ class MainTrainer:
                         if hasattr(g_model, 'compute_unsupervised_loss'):
                             loss = g_model.compute_unsupervised_loss(xb)
                         else:
-                            loss = torch.nn.functional.mse_loss(g_model.reconstruct(xb), xb)
+                            loss = torch.nn.functional.smooth_l1_loss(g_model.reconstruct(xb), xb, beta=1.0)
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(trainable_params, 0.5)
                         opt.step()

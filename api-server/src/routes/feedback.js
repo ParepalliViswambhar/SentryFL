@@ -10,7 +10,12 @@ const Joi = require('joi');
 const { authenticate } = require('../middleware/authenticate');
 const { validateBody, validateQuery } = require('../middleware/validation');
 const { asyncHandler, AppError } = require('../middleware/errorHandler');
-const { getExperiment: getPersistedExperiment, attachExperimentNames } = require('../services/experimentService');
+const {
+  getExperiment: getPersistedExperiment,
+  attachExperimentNames,
+  getActiveGlobalModelId,
+  resolveActiveGlobalModelId,
+} = require('../services/experimentService');
 const { logAction } = require('../services/auditService');
 const feedbackService = require('../services/feedbackService');
 
@@ -44,6 +49,26 @@ router.post(
       const exp = await getPersistedExperiment(experiment_id);
       if (!exp) {
         throw new AppError('Experiment not found', 404, { experiment_id });
+      }
+      const ownerId = exp.userId ?? exp.user_id;
+      const activeGlobalId = await resolveActiveGlobalModelId();
+      const isCurrentActiveGlobal = Boolean(
+        activeGlobalId &&
+        exp.experiment_id === activeGlobalId &&
+        (exp.config?.federation_mode ?? exp.federation_mode) === 'remote' &&
+        Number(exp.current_round ?? 0) >= 1
+      );
+      if (user.role !== 'admin' && ownerId !== user.userId && !isCurrentActiveGlobal) {
+        throw new AppError('Access denied: You can only submit feedback for the current Active Global Model', 403, {
+          experiment_id,
+        });
+      }
+    } else if (typeof getActiveGlobalModelId === 'function' && user.role !== 'admin') {
+      const explicitActiveId = await getActiveGlobalModelId();
+      if (explicitActiveId && experiment_id !== explicitActiveId) {
+        throw new AppError('Access denied: You can only submit feedback for the current Active Global Model', 403, {
+          experiment_id,
+        });
       }
     }
 

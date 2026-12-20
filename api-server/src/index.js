@@ -16,6 +16,11 @@ const WebSocketServer = require('./websocket');
 const db = require('./db/connection');
 const { seedDefaultAdmin } = require('./services/userService');
 const { getCorsOptions } = require('./utils/cors');
+const {
+  cleanupExpiredExperiments,
+  startExpiredExperimentCleanupScheduler,
+  stopExpiredExperimentCleanupScheduler,
+} = require('./services/experimentCleanupService');
 
 const app = express();
 // Trust the immediate reverse proxy (nginx) so rate limiting tracks real client IPs via X-Forwarded-For.
@@ -114,6 +119,16 @@ async function start() {
     process.exit(1);
   }
 
+  const cleanupOpts = {
+    experimentCache: experimentsRouter.experimentCache,
+    invalidateCaches: () => experimentsRouter.experimentCache?.flushAll?.(),
+    wsServer,
+  };
+  cleanupExpiredExperiments({ ...cleanupOpts, force: true }).catch((err) => {
+    console.warn('Initial expired experiment cleanup error:', err.message);
+  });
+  startExpiredExperimentCleanupScheduler(cleanupOpts);
+
   server.listen(PORT, () => {
     console.info(`🚀 SentryFL API Server running on port ${PORT}`);
     console.info(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
@@ -133,6 +148,7 @@ async function shutdown(signal) {
     // Ignore socket close error during shutdown
   }
   try {
+    stopExpiredExperimentCleanupScheduler();
     experimentsRouter.experimentCache?.close?.();
     require('./services/cacheService').cache?.close?.();
   } catch (err) {

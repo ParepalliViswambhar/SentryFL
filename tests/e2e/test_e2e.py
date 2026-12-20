@@ -316,16 +316,16 @@ def run_e2e() -> bool:
         log(FAIL, f"Config templates: {e}")
 
     # ============================================================
-    # 6. Admin Creates Remote Federated Experiment
+    # 6. Client 1 Creates Isolated Remote Experiment
     # ============================================================
-    print("\n-- 6. Admin Creates Remote Federated Experiment --------------")
+    print("\n-- 6. Client 1 Creates Isolated Remote Experiment ------------")
     experiment_id = None
-    if admin_token:
+    if client1_token:
         try:
             exp_config = {
                 "experiment_name": f"e2e_remote_{ts}",
                 "dataset": "SMD",
-                "model_type": "autoencoder",
+                "model_type": "patch_plm",
                 "num_clients": 2,
                 "num_rounds": 3,
                 "clients_per_round": 1,
@@ -343,29 +343,49 @@ def run_e2e() -> bool:
                 "enable_quantization": True,
                 "enable_byzantine_robust": True,
             }
-            resp, _ = http("POST", "/experiments", exp_config, token=admin_token, timeout=120)
+            resp, _ = http("POST", "/experiments", exp_config, token=client1_token, timeout=120)
             experiment_id = resp.get("experiment_id")
             if experiment_id:
-                log(PASS, f"Admin created remote experiment {experiment_id[:8]}... (status={resp.get('status')})")
+                log(PASS, f"Client 1 created isolated remote experiment {experiment_id[:8]}... (status={resp.get('status')})")
             else:
                 log(FAIL, f"Experiment creation returned no ID: {resp}")
         except Exception as e:
-            log(FAIL, f"Admin create remote experiment: {e}")
+            log(FAIL, f"Client 1 create remote experiment: {e}")
 
     # ============================================================
-    # 7. Client Discovers Experiment & Downloads Round 0 Model + Script
+    # 7. Experiment Isolation & Client 1 Downloads Model + Script
     # ============================================================
-    print("\n-- 7. Client Downloads Global Model & Training Script --------")
+    print("\n-- 7. Client Isolation & Downloads ---------------------------")
     if client1_token and experiment_id:
         try:
             resp, _ = http("GET", "/experiments/federated", token=client1_token)
             fed_ids = [e.get("experiment_id") or e.get("id") for e in resp.get("experiments", [])]
             if experiment_id in fed_ids:
-                log(PASS, f"Client discovered experiment {experiment_id[:8]}... in /experiments/federated")
+                log(PASS, f"Client 1 sees own experiment {experiment_id[:8]}... in /experiments/federated")
             else:
-                log(FAIL, f"Experiment missing from /experiments/federated: {fed_ids}")
+                log(FAIL, f"Experiment missing from Client 1 /experiments/federated: {fed_ids}")
         except Exception as e:
-            log(FAIL, f"Client list federated experiments: {e}")
+            log(FAIL, f"Client 1 list federated experiments: {e}")
+
+    if client2_token and experiment_id:
+        try:
+            resp2, _ = http("GET", "/experiments/federated", token=client2_token)
+            fed_ids2 = [e.get("experiment_id") or e.get("id") for e in resp2.get("experiments", [])]
+            if experiment_id not in fed_ids2:
+                log(PASS, "Client 2 does NOT see Client 1's experiment in /experiments/federated")
+            else:
+                log(FAIL, f"Client 2 leaked Client 1's experiment {experiment_id}!")
+            for ep in (f"/experiments/{experiment_id}/model", f"/experiments/{experiment_id}/client-script", f"/experiments/{experiment_id}/federated-status"):
+                try:
+                    http("GET", ep, token=client2_token)
+                    log(FAIL, f"Client 2 accessed Client 1 endpoint {ep} (expected 403!)")
+                except RuntimeError as e:
+                    if "403" in str(e):
+                        log(PASS, f"Client 2 blocked from Client 1 endpoint {ep} (403)")
+                    else:
+                        log(FAIL, f"Unexpected error checking Client 2 isolation on {ep}: {e}")
+        except Exception as e:
+            log(FAIL, f"Client 2 isolation check: {e}")
 
     model_r0_bytes = None
     if client1_token and experiment_id:
@@ -442,7 +462,7 @@ def run_e2e() -> bool:
             else:
                 log(FAIL, f"Offline --mode finetune failed (rc={res_ft.returncode})", res_ft.stderr or res_ft.stdout)
 
-            # 8c. Full client 1 round via script (--mode auto -> predicts, finetunes, authenticates & uploads -> Round 1)
+            # 8c. Single round via script (--rounds 1) -> predicts, finetunes, authenticates & uploads -> Round 1
             auto_cmd = [
                 sys.executable, str(script_path),
                 "--mode", "auto",
@@ -452,17 +472,18 @@ def run_e2e() -> bool:
                 "--experiment", experiment_id,
                 "--data", str(csv_path),
                 "--epochs", "1",
+                "--rounds", "1",
             ]
             res_auto = subprocess.run(auto_cmd, cwd=tmp, capture_output=True, text=True, timeout=180)
             if res_auto.returncode == 0 and "Accepted! Server aggregated update" in res_auto.stdout:
-                log(PASS, "Downloaded client script executed full round (--mode auto -> Round 1 aggregated)")
+                log(PASS, "Downloaded client script executed Round 1 (--mode auto --rounds 1)")
             else:
                 log(FAIL, f"Script --mode auto failed (rc={res_auto.returncode})", res_auto.stdout + "\n" + res_auto.stderr)
 
             # 8d. Download Round 1 global model & confirm weights genuinely changed via FedAvg
             model_r1_bytes = None
             try:
-                model_r1_bytes, _ = http("GET", f"/experiments/{experiment_id}/model", token=client2_token, timeout=120, raw=True)
+                model_r1_bytes, _ = http("GET", f"/experiments/{experiment_id}/model", token=client1_token, timeout=120, raw=True)
                 if sha256_bytes(model_r1_bytes) != sha256_bytes(model_r0_bytes):
                     log(PASS, f"Global model updated after Round 1 aggregation (sha256 {sha256_bytes(model_r0_bytes)[:8]} -> {sha256_bytes(model_r1_bytes)[:8]})")
                 else:
@@ -470,12 +491,12 @@ def run_e2e() -> bool:
             except Exception as e:
                 log(FAIL, f"Download Round 1 model: {e}")
 
-            # 8e. Client 2 trains from Round 1 weights and uploads via multipart FormData (UI upload flow -> Round 2)
-            if client2_token and model_r1_bytes:
+            # 8e. Client 1 trains from Round 1 weights and uploads via multipart FormData (UI upload flow -> Round 2)
+            if model_r1_bytes:
                 try:
                     model_r1_path = tmp / "global_r1.pt"
                     model_r1_path.write_bytes(model_r1_bytes)
-                    c2_update_path = tmp / "c2_r1_update.pt"
+                    c1_r2_update_path = tmp / "c1_r1_update.pt"
                     ft2_cmd = [
                         sys.executable, str(script_path),
                         "--mode", "finetune",
@@ -483,41 +504,41 @@ def run_e2e() -> bool:
                         "--data", str(csv_path),
                         "--epochs", "1",
                         "--no-upload",
-                        "--out", str(c2_update_path),
+                        "--out", str(c1_r2_update_path),
                     ]
                     res_ft2 = subprocess.run(ft2_cmd, cwd=tmp, capture_output=True, text=True, timeout=180)
-                    if res_ft2.returncode != 0 or not c2_update_path.exists():
-                        raise RuntimeError(f"Client 2 local finetune failed (rc={res_ft2.returncode}): {res_ft2.stderr or res_ft2.stdout}")
+                    if res_ft2.returncode != 0 or not c1_r2_update_path.exists():
+                        raise RuntimeError(f"Client 1 local finetune R2 failed (rc={res_ft2.returncode}): {res_ft2.stderr or res_ft2.stdout}")
 
-                    c2_bytes = c2_update_path.read_bytes()
-                    last_update_b64 = base64.b64encode(c2_bytes).decode("ascii")
+                    c1_r2_bytes = c1_r2_update_path.read_bytes()
+                    last_update_b64 = base64.b64encode(c1_r2_bytes).decode("ascii")
                     t_up0 = time.monotonic()
                     up_resp, _ = http_multipart(
                         f"/experiments/{experiment_id}/model/upload",
                         fields={
-                            "client_id": client2_username,
+                            "client_id": client1_username,
                             "num_samples": "140",
                             "share_metrics": "false",
                             "auto_aggregate": "true",
                         },
                         file_field_name="file",
-                        filename="c2_r1_update.pt",
-                        file_bytes=c2_bytes,
-                        token=client2_token,
+                        filename="c1_r1_update.pt",
+                        file_bytes=c1_r2_bytes,
+                        token=client1_token,
                         timeout=60,
                     )
                     up_secs = time.monotonic() - t_up0
                     if up_resp.get("accepted") and (up_resp.get("round") or up_resp.get("current_round", 0)) >= 2:
-                        log(PASS, f"Client 2 multipart UI-style upload aggregated -> Round {up_resp.get('round') or up_resp.get('current_round')} ({up_secs:.2f}s)")
+                        log(PASS, f"Client 1 multipart UI-style upload aggregated -> Round {up_resp.get('round') or up_resp.get('current_round')} ({up_secs:.2f}s)")
                     else:
-                        log(FAIL, f"Client 2 upload did not advance round: {up_resp}")
+                        log(FAIL, f"Client 1 R2 upload did not advance round: {up_resp}")
                 except Exception as e:
-                    log(FAIL, f"Client 2 upload: {e}")
+                    log(FAIL, f"Client 1 R2 upload: {e}")
 
     # ============================================================
-    # 9. Admin Monitoring & Multi-Client Ledger Isolation
+    # 9. Admin Monitoring & Hidden Stats Enforcement
     # ============================================================
-    print("\n-- 9. Admin Monitoring & Client Ledger Isolation -------------")
+    print("\n-- 9. Admin Monitoring & Hidden Stats Enforcement ------------")
     if admin_token and experiment_id:
         try:
             detail, _ = http("GET", f"/experiments/{experiment_id}", token=admin_token)
@@ -548,10 +569,10 @@ def run_e2e() -> bool:
                 for item in (rec.get("client_ledger") or [])
             ]
             admin_ledger_cids = {item.get("client_id") for item in admin_ledger_entries if isinstance(item, dict)}
-            if client1_username in admin_ledger_cids and client2_username in admin_ledger_cids:
-                log(PASS, f"Admin federated ledger tracks both clients ({sorted(admin_ledger_cids)})")
+            if client1_username in admin_ledger_cids:
+                log(PASS, f"Admin federated ledger tracks client ({sorted(admin_ledger_cids)})")
             else:
-                log(FAIL, f"Admin client ledger missing expected clients: {admin_ledger_entries}")
+                log(FAIL, f"Admin client ledger missing expected client: {admin_ledger_entries}")
             c1_entries = [item for item in admin_ledger_entries if isinstance(item, dict) and item.get("client_id") == client1_username]
             if c1_entries and c1_entries[-1].get("stats_hidden") is True and c1_entries[-1].get("loss") is None:
                 log(PASS, "Admin cannot inspect Client 1 training loss/accuracy when weights-only mode is used")
@@ -559,28 +580,6 @@ def run_e2e() -> bool:
                 log(FAIL, f"Expected hidden training stats for Client 1, got: {c1_entries}")
         except Exception as e:
             log(FAIL, f"Admin federated-status: {e}")
-
-    if client1_token and experiment_id:
-        try:
-            fed_c1, _ = http("GET", f"/experiments/{experiment_id}/federated-status", token=client1_token)
-            seen_cids = {
-                cm.get("client_id")
-                for entry in fed_c1.get("training", [])
-                for rec in (entry.get("data") if isinstance(entry.get("data"), list) else [entry])
-                for cm in (rec.get("client_metrics") or [])
-            }
-            seen_ledger_cids = {
-                item.get("client_id")
-                for entry in fed_c1.get("training", [])
-                for rec in (entry.get("data") if isinstance(entry.get("data"), list) else [entry])
-                for item in (rec.get("client_ledger") or [])
-            }
-            if client2_username not in seen_cids and client2_username not in seen_ledger_cids and not seen_ledger_cids:
-                log(PASS, "Client 1 cannot view Client 2's training metrics or ledger")
-            else:
-                log(FAIL, f"Client 1 leaked Client 2 data! ledger={seen_ledger_cids}, cids={seen_cids}")
-        except Exception as e:
-            log(FAIL, f"Client 1 federated-status check: {e}")
 
     # ============================================================
     # 10. Admin Private Experiment Isolation
@@ -638,19 +637,19 @@ def run_e2e() -> bool:
         except Exception as e:
             log(FAIL, f"Pause experiment: {e}")
 
-        if client2_token and last_update_b64:
+        if client1_token and last_update_b64:
             try:
                 http(
                     "POST",
                     f"/experiments/{experiment_id}/model/upload",
                     {
-                        "client_id": client2_username,
+                        "client_id": client1_username,
                         "num_samples": 115,
                         "update_base64": last_update_b64,
                         "metrics": {"final_loss": 0.1},
                         "auto_aggregate": True,
                     },
-                    token=client2_token,
+                    token=client1_token,
                     timeout=30,
                 )
                 log(FAIL, "Upload succeeded while experiment was PAUSED (expected 409!)")

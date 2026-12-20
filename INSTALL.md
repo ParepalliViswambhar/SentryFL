@@ -18,7 +18,9 @@ This guide provides comprehensive installation instructions for SentryFL, includ
 ### Minimum Requirements
 
 - **Operating System**: Linux (Ubuntu 18.04+), macOS (10.14+), or Windows 10/11
-- **Python**: 3.8 or higher
+- **Python**: 3.8 or higher (3.11 recommended)
+- **Node.js & npm** (for Web Dashboard & API Server): Node.js 18+ (20 LTS recommended), npm 9+
+- **PostgreSQL** (or Docker Desktop / Docker Compose): PostgreSQL 14+ (16 used in Docker Compose)
 - **RAM**: 8GB
 - **CPU**: 4 cores
 - **Disk Space**: 10GB (including datasets)
@@ -42,11 +44,23 @@ This guide provides comprehensive installation instructions for SentryFL, includ
 ### 1. Clone Repository
 
 ```bash
-git clone https://github.com/your-org/SentryFL.git
+git clone https://github.com/ParepalliViswambhar/SentryFL.git
 cd SentryFL
 ```
 
-### 2. Create Virtual Environment (Recommended)
+### 2A. Recommended Full Stack (Docker Compose)
+
+Starts PostgreSQL, Redis, Python ML Backend (`5000`), Node API Server (`3000`), React Dashboard, and Nginx Gateway (`80`/`443`):
+
+```bash
+cp .env.example .env      # PowerShell: copy .env.example .env
+# Edit .env and set a strong JWT_SECRET
+docker compose up --build -d
+```
+
+Open [`http://localhost`](http://localhost) (or [`https://localhost`](https://localhost)) in your browser. Default seeded Admin login is `admin` / `admin123` (override via `DEFAULT_ADMIN_USERNAME` / `DEFAULT_ADMIN_PASSWORD` or disable via `SEED_DEFAULT_ADMIN=false`). Clients can register from `/register`.
+
+### 2B. Create Python Virtual Environment (Local / CLI)
 
 ```bash
 # Using venv
@@ -492,8 +506,8 @@ python -m sentryfl.cli train --config my_experiment_config.yaml --data-path ./da
 ## Getting Help
 
 - **Documentation**: See [README.md](README.md) and other docs
-- **Issues**: https://github.com/your-org/SentryFL/issues
-- **Discussions**: https://github.com/your-org/SentryFL/discussions
+- **Issues**: https://github.com/ParepalliViswambhar/SentryFL/issues
+- **Discussions**: https://github.com/ParepalliViswambhar/SentryFL/discussions
 
 ## Version History
 

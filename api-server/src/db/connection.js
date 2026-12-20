@@ -97,6 +97,24 @@ const schemaStatements = [
   )`,
   'CREATE INDEX IF NOT EXISTS model_feedback_exp_idx ON model_feedback (experiment_id, created_at DESC)',
   'CREATE INDEX IF NOT EXISTS model_feedback_user_idx ON model_feedback (user_id, created_at DESC)',
+  `CREATE TABLE IF NOT EXISTS system_settings (
+    setting_key VARCHAR(120) PRIMARY KEY,
+    setting_value TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS client_finetune_sessions (
+    session_id UUID PRIMARY KEY,
+    experiment_id VARCHAR(120) NOT NULL,
+    user_id VARCHAR(120) NOT NULL,
+    username VARCHAR(120) NOT NULL,
+    session_name VARCHAR(160),
+    requested_rounds INTEGER NOT NULL DEFAULT 3,
+    start_round INTEGER NOT NULL DEFAULT 0,
+    local_epochs INTEGER NOT NULL DEFAULT 5,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  'CREATE INDEX IF NOT EXISTS client_finetune_sessions_user_idx ON client_finetune_sessions (user_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS client_finetune_sessions_exp_idx ON client_finetune_sessions (experiment_id, created_at DESC)',
 ];
 
 const createPool = () => {

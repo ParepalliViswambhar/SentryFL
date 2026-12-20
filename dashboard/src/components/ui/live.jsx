@@ -48,14 +48,25 @@ LiveDot.propTypes = {
 /** Status chip driven by the shared status vocabulary; pulses when live. */
 export function StatusChip({ status, size = 'small', sx }) {
   const meta = statusMeta(status);
+  const dotColor = meta.color === 'default' ? 'primary' : meta.color;
   return (
     <Chip
       size={size}
       color={meta.color === 'default' ? 'default' : meta.color}
       variant={meta.color === 'default' ? 'outlined' : 'filled'}
-      icon={meta.live ? <LiveDot color={meta.color === 'default' ? 'primary' : meta.color} size={8} sx={{ ml: 1 }} /> : undefined}
+      icon={(
+        <LiveDot
+          color={dotColor}
+          size={7}
+          pulse={meta.live}
+          sx={{
+            ml: 1,
+            bgcolor: meta.color === 'default' ? 'text.disabled' : `${dotColor}.main`,
+          }}
+        />
+      )}
       label={meta.label}
-      sx={{ fontWeight: 600, ...sx }}
+      sx={{ fontWeight: 700, flexShrink: 0, ...sx }}
     />
   );
 }

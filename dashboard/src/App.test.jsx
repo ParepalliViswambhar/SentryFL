@@ -99,7 +99,7 @@ describe('App Routing Integration', () => {
 
     fireEvent.click(screen.getAllByText('Scripts for Predictions')[0]);
     await waitFor(() => {
-      expect(screen.getByText('1. Choose Target Global Model')).toBeInTheDocument();
+      expect(screen.getByText('1. Active Global Model')).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getAllByText('Feedback of Model')[0]);

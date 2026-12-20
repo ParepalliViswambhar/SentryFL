@@ -54,6 +54,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
@@ -77,6 +78,31 @@ def _ssl_context():
     if ALLOW_INSECURE_TLS:
         return ssl._create_unverified_context()
     return None
+
+
+def _is_loopback_https(url):
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme == "https" and host in ("localhost", "127.0.0.1", "::1")
+    except Exception:
+        return False
+
+
+def _urlopen_with_tls(req, url, timeout):
+    global ALLOW_INSECURE_TLS
+    try:
+        return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+    except urllib.error.URLError as err:
+        if isinstance(getattr(err, "reason", None), ssl.SSLError):
+            if not ALLOW_INSECURE_TLS and _is_loopback_https(url):
+                print(f"[TLS] Self-signed localhost certificate detected for {url}; retrying with --insecure TLS mode.")
+                ALLOW_INSECURE_TLS = True
+                return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+            raise RuntimeError(
+                f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
+            ) from err
+        raise
 
 
 class HttpRequestError(RuntimeError):
@@ -110,17 +136,11 @@ def _http_json(method, url, token=None, body=None, timeout=180):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+        with _urlopen_with_tls(req, url, timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", errors="replace")
         raise HttpRequestError(err.code, url, detail, _extract_error_message(detail)) from err
-    except urllib.error.URLError as err:
-        if isinstance(getattr(err, "reason", None), ssl.SSLError):
-            raise RuntimeError(
-                f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
-            ) from err
-        raise
 
 
 def _http_bytes(url, token=None, timeout=180, wait_timeout=180):
@@ -132,7 +152,7 @@ def _http_bytes(url, token=None, timeout=180, wait_timeout=180):
     while True:
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+            with _urlopen_with_tls(req, url, timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as err:
             detail = err.read().decode("utf-8", errors="replace")
@@ -148,12 +168,6 @@ def _http_bytes(url, token=None, timeout=180, wait_timeout=180):
                 time.sleep(3.0)
                 continue
             raise HttpRequestError(err.code, url, detail, _extract_error_message(detail)) from err
-        except urllib.error.URLError as err:
-            if isinstance(getattr(err, "reason", None), ssl.SSLError):
-                raise RuntimeError(
-                    f"TLS verification failed for {url} (self-signed cert). Pass --insecure or --server http://localhost."
-                ) from err
-            raise
 
 
 class StandalonePositionalEncoding(nn.Module):
@@ -734,7 +748,9 @@ def load_local_dataset_with_meta(data_path, target_dim, window_size=100, stride=
             q75, q25 = np.percentile(scaled_raw, [75, 25], axis=0)
             iqr_std = (q75 - q25) / 1.3489795
             raw_std = np.std(scaled_raw, axis=0)
-            std = np.where(iqr_std > 1e-6, iqr_std, raw_std)
+            # Fall back to global std when sparse channels collapse IQR and avoid near-zero divisors
+            std = np.where((iqr_std > 1e-3) & (iqr_std >= 0.1 * raw_std), iqr_std, raw_std)
+            std = np.where(std < 0.02, np.maximum(raw_std, 0.02), std)
         else:
             mean = np.mean(scaled_raw, axis=0)
             std = np.std(scaled_raw, axis=0)
@@ -743,7 +759,7 @@ def load_local_dataset_with_meta(data_path, target_dim, window_size=100, stride=
     proc = raw.copy()
     if np.any(log_mask):
         proc[:, log_mask] = np.log1p(np.maximum(0.0, proc[:, log_mask]))
-    norm = ((proc - mean) / std).astype(np.float32)
+    norm = np.clip((proc - mean) / std, -8.0, 8.0).astype(np.float32)
 
     fitted_scaler = {
         "mean": mean.tolist(),
@@ -934,11 +950,9 @@ def run_local_finetune(model, windows, client_id, epochs=5, batch_size=64, lr=0.
         model.is_unsupervised.fill_(0 if supervised else 1)
 
     if supervised and train_scope == "head":
-        if hasattr(model, "vae") and hasattr(model, "cls_head"):
-            # Train compact 32-weight VAE classification output under tight DP clip norms
+        if hasattr(model, "cls_head"):
+            # Train compact final classification layer weights under tight DP clip norms
             head_set = {n for n, _ in model.named_parameters() if n == "cls_head.3.weight"}
-        elif hasattr(model, "cls_head"):
-            head_set = {n for n, _ in model.named_parameters() if n.startswith("cls_head.")}
         elif hasattr(model, "lstm"):
             # StudentLSTM centers fc1 features to zero mean & unit std, so keep fc1/fc2.bias unperturbed by DP noise
             head_set = {n for n, _ in model.named_parameters() if n == "fc2.weight"}
@@ -1076,17 +1090,18 @@ def run_local_finetune(model, windows, client_id, epochs=5, batch_size=64, lr=0.
                 if hasattr(model, "vae"):
                     xa = bx if bx.shape[1] == model.window_size else F.interpolate(bx.permute(0, 2, 1), size=model.window_size, mode="linear", align_corners=False).permute(0, 2, 1)
                     rec, mu, lv = model.vae(xa)
-                    loss = F.mse_loss(rec, xa) - 0.005 * torch.mean(1.0 + lv - mu.pow(2) - lv.exp().clamp_max(20.0))
+                    kld = -0.5 * torch.mean(1.0 + lv - mu.pow(2) - lv.exp().clamp_max(20.0))
+                    loss = F.smooth_l1_loss(rec, xa, beta=1.0) + 0.01 * torch.clamp(kld, min=0.0, max=10.0)
                 elif can_cache and hasattr(model, "recon_head"):
                     if bx.shape[1] > 1:
                         s = bseq[:, :-1, :]
                         s = s - s.mean(dim=1, keepdim=True)
                         pred = model.recon_head(F.normalize(s, dim=-1) * 0.5)
-                        loss = F.mse_loss(pred, bx[:, 1:, :])
+                        loss = F.smooth_l1_loss(pred, bx[:, 1:, :], beta=1.0)
                     else:
-                        loss = F.mse_loss(model.recon_head(F.normalize(bseq, dim=-1) * 0.5), bx)
+                        loss = F.smooth_l1_loss(model.recon_head(F.normalize(bseq, dim=-1) * 0.5), bx, beta=1.0)
                 else:
-                    loss = F.mse_loss(model.reconstruct(bx), bx)
+                    loss = F.smooth_l1_loss(model.reconstruct(bx), bx, beta=1.0)
             elif not supervised:
                 by_flat = by.squeeze(-1)
                 clean_mask = by_flat < 0.5
@@ -1254,10 +1269,13 @@ def main():
     parser.add_argument("--scaler", default=None, help="Optional path to saved local scaler JSON")
     parser.add_argument("--mode", choices=["predict", "finetune", "auto", "mia"], default=None)
     parser.add_argument("--epochs", type=int, default=5, help="Local finetuning epochs per round (default: 5)")
+    parser.add_argument("--rounds", type=int, default=None, help="Maximum rounds to run in this session (default: auto-run all remaining rounds until experiment completes)")
+    parser.add_argument("--client-id", default=None, help="Optional contributor/segment identifier reported in federated metrics (defaults to --username)")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=0.015)
     parser.add_argument("--train-scope", choices=["head", "all"], default="head", help="Train compact anomaly head (best DP robustness) or projection+head")
     parser.add_argument("--window-size", type=int, default=None, help="Sliding window size (auto uses 1 for labeled rows or short <=32-row prediction files)")
+    parser.add_argument("--stride", type=int, default=1, help="Sliding window stride when scanning local time-series (default: 1)")
     parser.add_argument("--threshold", type=float, default=None, help="Anomaly probability threshold (uses calibrated scaler threshold if saved, else 0.5)")
     parser.add_argument("--dp-sigma", type=float, default=0.002, help="Client-side DP-SGD Gaussian noise std added per step and before upload")
     parser.add_argument("--dp-clip", type=float, default=4.0, help="DP-SGD delta L2 clip norm")
@@ -1285,6 +1303,7 @@ def main():
         server_url = server_url[:-4]
     exp_id = args.experiment or DEFAULT_EXPERIMENT_ID
     username = args.username or "client1"
+    client_label = (args.client_id or username).strip() or username
     token = None
 
     has_cli_run_flags = any([args.mode, args.data, args.demo_data, args.username, args.password, args.no_upload, args.share_stats, args.no_stats])
@@ -1322,6 +1341,8 @@ def main():
             print(json.dumps(_http_json("POST", f"{server_url}/api/mia-reports/request", token=token, body={"experiment_id": exp_id, "note": note}), indent=2))
         return
 
+    exp_status_info = None
+    total_rounds = None
     if mode in ("finetune", "auto") and not args.no_upload and token:
         try:
             exp_status_info = _http_json(
@@ -1336,6 +1357,7 @@ def main():
             remote_status = str(exp_status_info.get("status") or "").lower()
             cur_rnd = exp_status_info.get("current_round")
             tot_rnd = exp_status_info.get("total_rounds")
+            total_rounds = int(tot_rnd) if tot_rnd else None
             rnd_note = f" (round {cur_rnd}/{tot_rnd})" if cur_rnd is not None and tot_rnd else ""
             if remote_status in ("completed", "stopped", "failed", "paused"):
                 print(
@@ -1363,104 +1385,8 @@ def main():
         if not data_path or not Path(data_path).exists():
             print(f"File not found: {data_path}")
 
-    if args.model and Path(args.model).exists():
-        model_file = Path(args.model)
-        print(f"\\n[1] Loading local global model file {model_file}...")
-        model_bytes = model_file.read_bytes()
-    else:
-        print(f"\\n[1] Downloading latest global model from {server_url}...")
-        model_bytes = _http_bytes(f"{server_url}/api/experiments/{exp_id}/model", token=token)
-        model_file = Path(f"{exp_id[:8]}-global-model.pt")
-        model_file.write_bytes(model_bytes)
-
-    model, input_dim, current_round = load_global_model(model_file)
-    print(f"Loaded global model Round {current_round} ({len(model_bytes):,} bytes, input_dim={input_dim}).")
-
-    default_scaler_path = Path(args.scaler) if args.scaler else Path(f".sentryfl_scaler_{exp_id[:8]}.json")
-    loaded_scaler = None
-    if mode == "predict":
-        for cand in (default_scaler_path, Path(str(model_file) + ".scaler.json")):
-            if cand.exists():
-                loaded_scaler = json.loads(cand.read_text(encoding="utf-8"))
-                break
-
-    is_unsup_model = bool(getattr(model, "supports_unsupervised", False) and int(getattr(model, "is_unsupervised", torch.tensor(1)).item()) == 1)
-    probe_ws = args.window_size
-    if probe_ws is None:
-        if loaded_scaler and loaded_scaler.get("window_size"):
-            probe_ws = int(loaded_scaler["window_size"])
-        else:
-            _, probe_shape, probe_labels, _, _ = load_local_dataset_with_meta(data_path, target_dim=input_dim, window_size=1, robust=is_unsup_model)
-            if probe_labels is not None:
-                probe_ws = 1
-            elif probe_shape[0] <= 32:
-                probe_ws = 1
-            elif probe_shape[0] < 400:
-                probe_ws = min(getattr(model, "window_size", 16), max(8, probe_shape[0] // 10))
-            else:
-                probe_ws = min(getattr(model, "window_size", 50), 50)
-
-    windows, raw_shape, row_labels, row_label_names, active_scaler = load_local_dataset_with_meta(
-        data_path, target_dim=input_dim, window_size=probe_ws, scaler=loaded_scaler, robust=is_unsup_model
-    )
-    print(f"Loaded local dataset {raw_shape[0]} rows x {raw_shape[1]} features -> {len(windows)} local windows (window_size={probe_ws}, labels={'yes' if row_labels is not None else 'no'}).")
-
-    if mode in ("predict", "auto"):
-        model_cls_thresh = float(model.cls_threshold.item()) if (hasattr(model, "cls_threshold") and not is_unsup_model) else 0.5
-        if args.threshold is not None:
-            eff_thresh = float(args.threshold)
-        elif not is_unsup_model and abs(model_cls_thresh - 0.5) > 1e-4:
-            eff_thresh = model_cls_thresh
-        else:
-            eff_thresh = float((loaded_scaler or {}).get("threshold", model_cls_thresh))
-        pred_json = args.out if (mode == "predict" and args.out) else f"{username}-{exp_id[:8]}-predictions.json"
-        pred_csv = args.out_csv or f"{username}-{exp_id[:8]}-predictions.csv"
-        pred, pred_rows = run_local_inference(
-            model,
-            windows,
-            raw_rows=raw_shape[0],
-            window_size=probe_ws,
-            batch_size=args.batch_size,
-            threshold=eff_thresh,
-            output_path=pred_json,
-            output_csv_path=pred_csv,
-            true_labels=row_labels,
-            true_label_names=row_label_names,
-            calibrated=bool((loaded_scaler or {}).get("calibrated", False) or (not is_unsup_model and hasattr(model, "cls_threshold") and abs(model_cls_thresh - 0.5) > 1e-4)),
-        )
-        print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}, threshold={eff_thresh:.2f}) -> {pred_csv}, {pred_json}")
-        if pred.get("validation"):
-            v = pred["validation"]
-            auc_str = f"{v['auc_roc']:.4f}" if v["auc_roc"] is not None else "n/a"
-            print(f"[Validate] Accuracy={v['accuracy']:.2%} | F1={v['f1_score']:.3f} | Precision={v['precision']:.3f} | Recall={v['recall']:.3f} | AUC={auc_str} -> Status: {v['status']}")
-        if len(pred_rows) <= 25:
-            for pr in pred_rows:
-                truth_tag = f" [true={pr['true_label']} | {'OK' if pr.get('correct') else 'MISS'}]" if "true_label" in pr else ""
-                print(f"  Row {pr['index'] + 1}: score={pr['anomaly_score']:.4f} -> {pr['label']}{truth_tag}")
-
-    if mode in ("finetune", "auto"):
-        effective_sigma = 0.0 if args.no_dp_noise else float(args.dp_sigma)
-        print(f"[Finetune] Training locally (scope={args.train_scope}, epochs={args.epochs}, DP sigma={effective_sigma}, clip={args.dp_clip}; admin cannot monitor)...")
-        upd_file, metrics = run_local_finetune(
-            model,
-            windows,
-            username,
-            epochs=args.epochs,
-            batch_size=args.batch_size,
-            lr=args.lr,
-            out_path=(None if mode == "predict" else args.out),
-            dp_sigma=effective_sigma,
-            dp_clip_norm=float(args.dp_clip),
-            labels=row_labels,
-            train_scope=args.train_scope,
-            scaler=active_scaler,
-            scaler_path=str(default_scaler_path),
-        )
-        val_auc_s = f"{metrics['val_auc']:.3f}" if metrics.get("val_auc") is not None else "n/a"
-        print(f"[Finetune] Saved DP-SGD Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, local_acc={metrics['local_accuracy']:.2%}, val_auc={val_auc_s}, dp_sigma={effective_sigma})")
-        if args.no_upload or not token:
-            print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in Old Experiments or rerun without --no-upload.")
-            return
+    share_stats = False
+    if mode in ("finetune", "auto") and not args.no_upload and token:
         if args.share_stats and not args.no_stats:
             share_stats = True
         elif args.no_stats:
@@ -1471,53 +1397,222 @@ def main():
         else:
             share_stats = False
 
-        if share_stats:
-            upload_metrics = {**metrics, "share_metrics": True}
-            upload_raw_bytes = upd_file.read_bytes()
-            print("[Upload] Sharing local stats with Admin dashboard (--share-stats).")
-        else:
-            upload_metrics = {
-                "client_id": username,
-                "num_samples": metrics["num_samples"],
-                "share_metrics": False,
-                "stats_hidden": True,
-            }
-            payload_obj = torch.load(upd_file, map_location="cpu", weights_only=False)
-            if isinstance(payload_obj, dict):
-                payload_obj["metrics"] = dict(upload_metrics)
-            buf = io.BytesIO()
-            torch.save(payload_obj, buf)
-            upload_raw_bytes = buf.getvalue()
-            print("[Upload] Uploading weights only — stats hidden from Client & Admin dashboards (--no-stats).")
+    will_loop_rounds = mode in ("finetune", "auto") and not args.no_upload and bool(token)
+    max_session_rounds = args.rounds if (args.rounds is not None and args.rounds > 0) else (None if will_loop_rounds else 1)
 
-        b64 = base64.b64encode(upload_raw_bytes).decode("ascii")
-        try:
-            resp = _http_json(
-                "POST",
-                f"{server_url}/api/experiments/{exp_id}/model/upload",
-                token=token,
-                timeout=300,
-                body={
-                    "client_id": username,
-                    "num_samples": metrics["num_samples"],
-                    "update_base64": b64,
-                    "metrics": upload_metrics,
-                    "share_metrics": share_stats,
-                    "auto_aggregate": True,
-                },
-            )
-        except HttpRequestError as err:
-            if err.status == 409:
-                reason = err.server_message or err.detail
-                print(
-                    f"\\n[Upload Rejected - HTTP 409 Conflict] {reason}\\n"
-                    f"Your local finetuned weights remain saved at {upd_file}.\\n"
-                    f"Tip: Run with --mode predict or --no-upload, or target an active ('running') remote experiment.",
-                    file=sys.stderr,
+    windows = None
+    raw_shape = None
+    row_labels = None
+    row_label_names = None
+    active_scaler = None
+    loaded_scaler = None
+    default_scaler_path = Path(args.scaler) if args.scaler else Path(f".sentryfl_scaler_{exp_id[:8]}.json")
+    probe_ws = args.window_size
+
+    rounds_done = 0
+    expected_min_round = 0
+    while True:
+        if rounds_done > 0 and token:
+            try:
+                exp_status_info = _http_json(
+                    "GET",
+                    f"{server_url}/api/experiments/{exp_id}/federated-status",
+                    token=token,
+                    timeout=30,
                 )
-                sys.exit(1)
-            raise
-        print(f"[Upload] Accepted! Server aggregated update -> Round {resp.get('round', resp.get('current_round'))} (status={resp.get('status')}).")
+            except Exception:
+                exp_status_info = None
+            if isinstance(exp_status_info, dict):
+                remote_status = str(exp_status_info.get("status") or "").lower()
+                cur_rnd = int(exp_status_info.get("current_round") or 0)
+                tot_rnd = int(exp_status_info.get("total_rounds") or total_rounds or 0)
+                if tot_rnd:
+                    total_rounds = tot_rnd
+                if remote_status in ("completed", "stopped", "failed", "paused") or (tot_rnd and cur_rnd >= tot_rnd):
+                    print(f"\\n[Complete] Experiment {exp_id} is '{remote_status or 'completed'}' (Round {cur_rnd}/{tot_rnd or cur_rnd}). Stopping round loop.")
+                    break
+
+        if rounds_done == 0 and args.model and Path(args.model).exists():
+            model_file = Path(args.model)
+            print(f"\\n[1] Loading local global model file {model_file}...")
+            model_bytes = model_file.read_bytes()
+            model, input_dim, current_round = load_global_model(model_file)
+        else:
+            print(f"\\n[1] Downloading latest global model from {server_url}...")
+            model_file = Path(f"{exp_id[:8]}-global-model.pt")
+            model_bytes = b""
+            model = None
+            input_dim = 38
+            current_round = 0
+            for fetch_attempt in range(10):
+                model_bytes = _http_bytes(f"{server_url}/api/experiments/{exp_id}/model", token=token)
+                model_file.write_bytes(model_bytes)
+                model, input_dim, current_round = load_global_model(model_file)
+                if rounds_done == 0 or current_round >= expected_min_round or fetch_attempt == 9:
+                    break
+                time.sleep(0.5)
+
+        print(f"Loaded global model Round {current_round} ({len(model_bytes):,} bytes, input_dim={input_dim}).")
+        if total_rounds:
+            print(f"--- Executing Round {current_round + 1}/{total_rounds} ---")
+
+        if windows is None:
+            if mode == "predict":
+                for cand in (default_scaler_path, Path(str(model_file) + ".scaler.json")):
+                    if cand.exists():
+                        loaded_scaler = json.loads(cand.read_text(encoding="utf-8"))
+                        break
+
+            is_unsup_model = bool(getattr(model, "supports_unsupervised", False) and int(getattr(model, "is_unsupervised", torch.tensor(1)).item()) == 1)
+            if probe_ws is None:
+                if loaded_scaler and loaded_scaler.get("window_size"):
+                    probe_ws = int(loaded_scaler["window_size"])
+                else:
+                    _, probe_shape, probe_labels, _, _ = load_local_dataset_with_meta(data_path, target_dim=input_dim, window_size=1, robust=is_unsup_model)
+                    if probe_labels is not None:
+                        probe_ws = 1
+                    elif probe_shape[0] <= 32:
+                        probe_ws = 1
+                    elif probe_shape[0] < 400:
+                        probe_ws = min(getattr(model, "window_size", 16), max(8, probe_shape[0] // 10))
+                    else:
+                        probe_ws = min(getattr(model, "window_size", 50), 50)
+
+            windows, raw_shape, row_labels, row_label_names, active_scaler = load_local_dataset_with_meta(
+                data_path, target_dim=input_dim, window_size=probe_ws, stride=max(1, int(args.stride)), scaler=loaded_scaler, robust=is_unsup_model
+            )
+            print(f"Loaded local dataset {raw_shape[0]} rows x {raw_shape[1]} features -> {len(windows)} local windows (window_size={probe_ws}, stride={max(1, int(args.stride))}, labels={'yes' if row_labels is not None else 'no'}).")
+        else:
+            is_unsup_model = bool(getattr(model, "supports_unsupervised", False) and int(getattr(model, "is_unsupervised", torch.tensor(1)).item()) == 1)
+
+        if mode in ("predict", "auto"):
+            model_cls_thresh = float(model.cls_threshold.item()) if (hasattr(model, "cls_threshold") and not is_unsup_model) else 0.5
+            if args.threshold is not None:
+                eff_thresh = float(args.threshold)
+            elif not is_unsup_model and abs(model_cls_thresh - 0.5) > 1e-4:
+                eff_thresh = model_cls_thresh
+            else:
+                eff_thresh = float((loaded_scaler or active_scaler or {}).get("threshold", model_cls_thresh))
+            pred_json = args.out if (mode == "predict" and args.out) else f"{client_label}-{exp_id[:8]}-predictions.json"
+            pred_csv = args.out_csv or f"{client_label}-{exp_id[:8]}-predictions.csv"
+            pred, pred_rows = run_local_inference(
+                model,
+                windows,
+                raw_rows=raw_shape[0],
+                window_size=probe_ws,
+                batch_size=args.batch_size,
+                threshold=eff_thresh,
+                output_path=pred_json,
+                output_csv_path=pred_csv,
+                true_labels=row_labels,
+                true_label_names=row_label_names,
+                calibrated=bool((loaded_scaler or {}).get("calibrated", False) or (not is_unsup_model and hasattr(model, "cls_threshold") and abs(model_cls_thresh - 0.5) > 1e-4)),
+            )
+            print(f"[Predict] {pred['anomalies_detected']}/{pred['total_windows']} anomalous windows ({pred['anomaly_rate']:.2%}, threshold={eff_thresh:.2f}) -> {pred_csv}, {pred_json}")
+            if pred.get("validation"):
+                v = pred["validation"]
+                auc_str = f"{v['auc_roc']:.4f}" if v["auc_roc"] is not None else "n/a"
+                print(f"[Validate] Accuracy={v['accuracy']:.2%} | F1={v['f1_score']:.3f} | Precision={v['precision']:.3f} | Recall={v['recall']:.3f} | AUC={auc_str} -> Status: {v['status']}")
+            if len(pred_rows) <= 25:
+                for pr in pred_rows:
+                    truth_tag = f" [true={pr['true_label']} | {'OK' if pr.get('correct') else 'MISS'}]" if "true_label" in pr else ""
+                    print(f"  Row {pr['index'] + 1}: score={pr['anomaly_score']:.4f} -> {pr['label']}{truth_tag}")
+
+        if mode == "predict":
+            break
+
+        if mode in ("finetune", "auto"):
+            effective_sigma = 0.0 if args.no_dp_noise else float(args.dp_sigma)
+            print(f"[Finetune] Training locally (scope={args.train_scope}, epochs={args.epochs}, DP sigma={effective_sigma}, clip={args.dp_clip}; admin cannot monitor)...")
+            upd_file, metrics = run_local_finetune(
+                model,
+                windows,
+                client_label,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                out_path=(None if mode == "predict" else args.out),
+                dp_sigma=effective_sigma,
+                dp_clip_norm=float(args.dp_clip),
+                labels=row_labels,
+                train_scope=args.train_scope,
+                scaler=active_scaler,
+                scaler_path=str(default_scaler_path),
+            )
+            val_auc_s = f"{metrics['val_auc']:.3f}" if metrics.get("val_auc") is not None else "n/a"
+            print(f"[Finetune] Saved DP-SGD Gaussian-perturbed update weights -> {upd_file} ({upd_file.stat().st_size:,} bytes, loss={metrics['final_loss']:.4f}, local_acc={metrics['local_accuracy']:.2%}, val_auc={val_auc_s}, dp_sigma={effective_sigma})")
+            if args.no_upload or not token:
+                print(f"[Local] Skipping automatic upload (--no-upload). Upload {upd_file} in Old Experiments or rerun without --no-upload.")
+                break
+
+            if share_stats:
+                upload_metrics = {**metrics, "share_metrics": True}
+                upload_raw_bytes = upd_file.read_bytes()
+                print("[Upload] Sharing local stats with Admin dashboard (--share-stats).")
+            else:
+                upload_metrics = {
+                    "client_id": client_label,
+                    "num_samples": metrics["num_samples"],
+                    "share_metrics": False,
+                    "stats_hidden": True,
+                }
+                payload_obj = torch.load(upd_file, map_location="cpu", weights_only=False)
+                if isinstance(payload_obj, dict):
+                    payload_obj["metrics"] = dict(upload_metrics)
+                buf = io.BytesIO()
+                torch.save(payload_obj, buf)
+                upload_raw_bytes = buf.getvalue()
+                print("[Upload] Uploading weights only — stats hidden from Client & Admin dashboards (--no-stats).")
+
+            b64 = base64.b64encode(upload_raw_bytes).decode("ascii")
+            try:
+                resp = _http_json(
+                    "POST",
+                    f"{server_url}/api/experiments/{exp_id}/model/upload",
+                    token=token,
+                    timeout=300,
+                    body={
+                        "client_id": client_label,
+                        "num_samples": metrics["num_samples"],
+                        "update_base64": b64,
+                        "metrics": upload_metrics,
+                        "share_metrics": share_stats,
+                        "auto_aggregate": True,
+                    },
+                )
+            except HttpRequestError as err:
+                if err.status == 409:
+                    reason = err.server_message or err.detail
+                    if rounds_done > 0 and "completed" in str(reason).lower():
+                        print(f"\\n[Complete] Experiment {exp_id} finished on server after {rounds_done} round(s).")
+                        break
+                    print(
+                        f"\\n[Upload Rejected - HTTP 409 Conflict] {reason}\\n"
+                        f"Your local finetuned weights remain saved at {upd_file}.\\n"
+                        f"Tip: Run with --mode predict or --no-upload, or target an active ('running') remote experiment.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                raise
+
+            new_round = resp.get("round", resp.get("current_round"))
+            exp_status = str(resp.get("experiment_status") or "").lower()
+            rounds_done += 1
+            if isinstance(new_round, int):
+                expected_min_round = new_round
+            else:
+                expected_min_round = current_round + 1
+            rnd_total_label = f"/{total_rounds}" if total_rounds else ""
+            print(f"[Upload] Accepted! Server aggregated update -> Round {new_round}{rnd_total_label} (status={resp.get('status')}).")
+
+            if max_session_rounds is not None and rounds_done >= max_session_rounds:
+                break
+            if exp_status in ("completed", "stopped", "failed", "paused"):
+                print(f"\\n[Complete] Experiment {exp_id} is now '{exp_status}' (Round {new_round}{rnd_total_label}). All requested rounds finished!")
+                break
+            if total_rounds and isinstance(new_round, int) and new_round >= total_rounds:
+                print(f"\\n[Complete] Finished all {new_round}/{total_rounds} federated rounds!")
+                break
 
 
 if __name__ == "__main__":

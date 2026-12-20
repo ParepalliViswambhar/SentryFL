@@ -408,7 +408,8 @@ class SentryFLClient:
                 q75, q25 = np.percentile(scaled_raw, [75, 25], axis=0)
                 iqr_std = (q75 - q25) / 1.3489795
                 raw_std = np.std(scaled_raw, axis=0)
-                std = np.where(iqr_std > 1e-6, iqr_std, raw_std)
+                std = np.where((iqr_std > 1e-3) & (iqr_std >= 0.1 * raw_std), iqr_std, raw_std)
+                std = np.where(std < 0.02, np.maximum(raw_std, 0.02), std)
             else:
                 mean = np.mean(scaled_raw, axis=0)
                 std = np.std(scaled_raw, axis=0)
@@ -417,7 +418,7 @@ class SentryFLClient:
         proc = raw_aligned.copy()
         if np.any(log_mask):
             proc[:, log_mask] = np.log1p(np.maximum(0.0, proc[:, log_mask]))
-        normalized = ((proc - mean) / std).astype(np.float32)
+        normalized = np.clip((proc - mean) / std, -8.0, 8.0).astype(np.float32)
 
         fitted_scaler = {
             "mean": mean.tolist(),

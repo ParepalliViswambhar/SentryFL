@@ -103,9 +103,70 @@ const deleteExperimentMetricsAfterRound = async (experimentId, maxRound) => {
   );
 };
 
+/**
+ * Summarize shared training stats per experiment for card/thumbnail previews.
+ * Never returns loss or accuracy for rounds where stats were hidden.
+ */
+const getExperimentStatsSummaries = async (experimentIds = []) => {
+  const summaries = new Map();
+  if (process.env.NODE_ENV === 'test' || !Array.isArray(experimentIds) || experimentIds.length === 0) {
+    return summaries;
+  }
+  const uniqueIds = [...new Set(experimentIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return summaries;
+  try {
+    const result = await db.query(
+      `SELECT experiment_id, round_number, payload
+       FROM experiment_metrics
+       WHERE experiment_id = ANY($1::text[]) AND metric_category = 'training'
+       ORDER BY experiment_id ASC, round_number ASC`,
+      [uniqueIds]
+    );
+    for (const row of result.rows) {
+      const payload = row.payload || {};
+      const entry = summaries.get(row.experiment_id) || {
+        stats_shared: false,
+        latest_loss: null,
+        latest_accuracy: null,
+        latest_round: 0,
+        rounds_uploaded: 0,
+      };
+      entry.rounds_uploaded += 1;
+      entry.latest_round = Math.max(entry.latest_round, Number(row.round_number) || 0);
+      const clientRows = Array.isArray(payload.client_metrics) ? payload.client_metrics : [];
+      const firstSharedClient = clientRows.find(
+        (c) => c && !c.stats_hidden && (c.loss != null || c.accuracy != null)
+      );
+      const roundHidden = Boolean(payload.stats_hidden);
+      const rawLoss =
+        !roundHidden && (payload.loss ?? payload.global_loss ?? firstSharedClient?.loss) != null
+          ? (payload.loss ?? payload.global_loss ?? firstSharedClient?.loss)
+          : firstSharedClient?.loss;
+      const rawAcc =
+        !roundHidden && (payload.accuracy ?? payload.global_accuracy ?? firstSharedClient?.accuracy) != null
+          ? (payload.accuracy ?? payload.global_accuracy ?? firstSharedClient?.accuracy)
+          : firstSharedClient?.accuracy;
+      if (rawLoss != null || rawAcc != null) {
+        entry.stats_shared = true;
+        if (rawLoss != null && Number.isFinite(Number(rawLoss))) {
+          entry.latest_loss = Number(rawLoss);
+        }
+        if (rawAcc != null && Number.isFinite(Number(rawAcc))) {
+          entry.latest_accuracy = Number(rawAcc);
+        }
+      }
+      summaries.set(row.experiment_id, entry);
+    }
+  } catch {
+    // Non-fatal preview enrichment fallback
+  }
+  return summaries;
+};
+
 module.exports = {
   saveMetricRecord,
   getMetricRecords,
   deleteExperimentMetrics,
   deleteExperimentMetricsAfterRound,
+  getExperimentStatsSummaries,
 };

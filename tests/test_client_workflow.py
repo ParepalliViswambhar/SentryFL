@@ -198,3 +198,71 @@ def test_upload_update_stops_immediately_on_409(tmp_path, monkeypatch):
         client.upload_update(update_path=upd_file)
 
     assert len(post_calls) == 1
+
+
+def test_restore_from_state_purges_expired_incomplete_runs(tmp_path):
+    import json
+    import time
+    from sentryfl.api.runner import ExperimentRunner
+
+    old_running_dir = tmp_path / "exp-old-running"
+    old_running_dir.mkdir(parents=True)
+    (old_running_dir / "state.json").write_text(
+        json.dumps({
+            "experiment_id": "exp-old-running",
+            "status": "running",
+            "current_round": 1,
+            "created_at": time.time() - (25 * 3600),
+            "config": {"dataset": "SMD", "federation_mode": "remote", "num_rounds": 3},
+        }),
+        encoding="utf-8",
+    )
+
+    old_completed_dir = tmp_path / "exp-old-completed"
+    old_completed_dir.mkdir(parents=True)
+    (old_completed_dir / "state.json").write_text(
+        json.dumps({
+            "experiment_id": "exp-old-completed",
+            "status": "completed",
+            "current_round": 3,
+            "created_at": time.time() - (25 * 3600),
+            "config": {"dataset": "SMD", "federation_mode": "remote", "num_rounds": 3},
+        }),
+        encoding="utf-8",
+    )
+
+    assert ExperimentRunner.restore_from_state(old_running_dir) is None
+    assert not old_running_dir.exists()
+    restored = ExperimentRunner.restore_from_state(old_completed_dir)
+    assert restored is not None
+    assert restored.status == "completed"
+
+
+def test_generated_client_script_compiles_and_loops_rounds(tmp_path):
+    import subprocess
+    import sys
+
+    node_cmd = [
+        "node",
+        "-e",
+        (
+            "const { buildClientScript } = require('./api-server/src/utils/clientScriptTemplate');"
+            "process.stdout.write(buildClientScript({ experimentId: '7a9abd65-2b84-487a-9537-ab44f645d256', "
+            "experimentName: 'TestLoop', serverUrl: 'https://localhost', modelType: 'patch_plm', dataset: 'SMD' }));"
+        ),
+    ]
+    res = subprocess.run(node_cmd, capture_output=True, text=True, check=True)
+    script_src = res.stdout
+    script_file = tmp_path / "client_gen.py"
+    script_file.write_text(script_src, encoding="utf-8")
+
+    # Must compile cleanly without syntax/escape errors
+    compile(script_src, str(script_file), "exec")
+
+    ns = {}
+    exec(compile(script_src, str(script_file), "exec"), ns)
+    assert ns["_is_loopback_https"]("https://localhost/api/auth/login") is True
+    assert ns["_is_loopback_https"]("https://127.0.0.1:8443/api/auth/login") is True
+    assert ns["_is_loopback_https"]("https://example.com/api/auth/login") is False
+    assert "while True:" in script_src
+    assert "--rounds" in script_src

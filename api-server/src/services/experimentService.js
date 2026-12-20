@@ -86,9 +86,13 @@ const listExperiments = async ({ userId, isAdmin, status, limit, offset }) => {
   return result.rows.map(toExperiment);
 };
 
-const listFederatedExperiments = async ({ status, limit = 100, offset = 0 } = {}) => {
+const listFederatedExperiments = async ({ userId, isAdmin = false, status, limit = 100, offset = 0 } = {}) => {
   const values = [];
   const filters = [`(config->>'federation_mode') = 'remote'`];
+  if (!isAdmin) {
+    values.push(userId);
+    filters.push(`user_id = $${values.length}`);
+  }
   if (status) {
     values.push(status);
     filters.push(`status = $${values.length}`);
@@ -131,7 +135,104 @@ const updateExperiment = async (experimentId, fields) => {
 };
 
 const deleteExperiment = async (experimentId) => {
+  await db.query('DELETE FROM client_finetune_sessions WHERE experiment_id = $1', [experimentId]);
+  await db.query("DELETE FROM system_settings WHERE setting_key = 'active_global_model_id' AND setting_value = $1", [experimentId]);
+  await db.query('DELETE FROM mia_report_requests WHERE experiment_id = $1', [experimentId]);
+  await db.query('DELETE FROM model_feedback WHERE experiment_id = $1', [experimentId]);
+  await db.query('DELETE FROM experiment_metrics WHERE experiment_id = $1', [experimentId]);
   await db.query('DELETE FROM experiments WHERE experiment_id = $1', [experimentId]);
+};
+
+const getActiveGlobalModelId = async () => {
+  const res = await db.query(
+    "SELECT setting_value FROM system_settings WHERE setting_key = 'active_global_model_id'"
+  );
+  return res.rows[0]?.setting_value || null;
+};
+
+const setActiveGlobalModelId = async (experimentId) => {
+  await db.query(
+    `INSERT INTO system_settings (setting_key, setting_value, updated_at)
+     VALUES ('active_global_model_id', $1, NOW())
+     ON CONFLICT (setting_key) DO UPDATE SET
+       setting_value = EXCLUDED.setting_value,
+       updated_at = NOW()`,
+    [experimentId]
+  );
+  return experimentId;
+};
+
+const resolveActiveGlobalModelId = async ({ allowAutoFallback = process.env.NODE_ENV !== 'test' } = {}) => {
+  const explicit = await getActiveGlobalModelId();
+  if (explicit) return explicit;
+  if (!allowAutoFallback) return null;
+  const fallbackRes = await db.query(
+    `SELECT experiment_id FROM experiments
+     WHERE (config->>'federation_mode') = 'remote'
+     ORDER BY (CASE WHEN current_round >= 1 THEN 0 ELSE 1 END) ASC, updated_at DESC, created_at DESC
+     LIMIT 1`
+  );
+  const chosen = fallbackRes.rows[0]?.experiment_id || null;
+  if (chosen) {
+    await setActiveGlobalModelId(chosen);
+  }
+  return chosen;
+};
+
+const createFinetuneSession = async ({
+  sessionId,
+  experimentId,
+  userId,
+  username,
+  sessionName,
+  requestedRounds = 3,
+  startRound = 0,
+  localEpochs = 5,
+}) => {
+  const res = await db.query(
+    `INSERT INTO client_finetune_sessions (
+      session_id, experiment_id, user_id, username, session_name, requested_rounds, start_round, local_epochs, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+    RETURNING *`,
+    [
+      sessionId,
+      experimentId,
+      userId,
+      username,
+      sessionName || null,
+      Number(requestedRounds) || 3,
+      Number(startRound) || 0,
+      Number(localEpochs) || 5,
+    ]
+  );
+  return res.rows[0];
+};
+
+const listUserFinetuneSessions = async (userId) => {
+  if (!userId) return [];
+  const res = await db.query(
+    `SELECT * FROM client_finetune_sessions WHERE user_id = $1 ORDER BY created_at DESC`,
+    [userId]
+  );
+  return res.rows;
+};
+
+const hasUserFinetuneSession = async (experimentId, userId) => {
+  if (!experimentId || !userId) return false;
+  const res = await db.query(
+    `SELECT 1 FROM client_finetune_sessions WHERE experiment_id = $1 AND user_id = $2 LIMIT 1`,
+    [experimentId, userId]
+  );
+  return res.rows.length > 0;
+};
+
+const deleteUserFinetuneSession = async (experimentId, userId) => {
+  if (!experimentId || !userId) return 0;
+  const res = await db.query(
+    `DELETE FROM client_finetune_sessions WHERE experiment_id = $1 AND user_id = $2`,
+    [experimentId, userId]
+  );
+  return res.rowCount || 0;
 };
 
 const attachExperimentNames = async (records) => {
@@ -169,4 +270,11 @@ module.exports = {
   updateExperiment,
   deleteExperiment,
   attachExperimentNames,
+  getActiveGlobalModelId,
+  setActiveGlobalModelId,
+  resolveActiveGlobalModelId,
+  createFinetuneSession,
+  listUserFinetuneSessions,
+  hasUserFinetuneSession,
+  deleteUserFinetuneSession,
 };

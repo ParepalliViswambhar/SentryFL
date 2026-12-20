@@ -347,7 +347,7 @@ class FederatedClient:
                     if hasattr(base_model, 'compute_unsupervised_loss'):
                         loss = base_model.compute_unsupervised_loss(batch_x)
                     else:
-                        loss = torch.nn.functional.mse_loss(base_model.reconstruct(batch_x), batch_x)
+                        loss = torch.nn.functional.smooth_l1_loss(base_model.reconstruct(batch_x), batch_x, beta=1.0)
                 elif (
                     is_unlabeled_normal
                     and getattr(base_model, 'unsupervised_contrast', False)

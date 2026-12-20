@@ -6,7 +6,9 @@ This guide provides comprehensive documentation for using the SentryFL command-l
 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
-- [Commands](#commands)
+- [Interactive Edge Client Scripts (Web Dashboard)](#interactive-edge-client-scripts-web-dashboard)
+- [Remote Client SDK (`sentryfl.client`)](#remote-client-sdk-sentryflclient)
+- [Research CLI Commands (`sentryfl.cli`)](#commands)
   - [train](#train-command)
   - [evaluate](#evaluate-command)
   - [ablation](#ablation-command)
@@ -23,9 +25,11 @@ Make sure SentryFL is installed with all dependencies:
 pip install -r requirements.txt
 ```
 
+> **Note**: Downloaded dashboard scripts (`sentryfl_client_<id>.py` and `sentryfl_predict_<id>.py`) require Python 3.8+ with PyTorch (`torch`), `numpy`, and `pandas` on the client host. Raw data never leaves the client machine.
+
 ## Quick Start
 
-The CLI can be invoked using either:
+The research CLI can be invoked using either:
 
 ```bash
 python -m sentryfl.cli <command> [options]
@@ -43,6 +47,74 @@ To see help for a specific command:
 
 ```bash
 python -m sentryfl.cli train --help
+```
+
+## Interactive Edge Client Scripts (Web Dashboard)
+
+When using the web dashboard (`http://localhost` or `https://localhost`), clients download standalone Python scripts generated specifically for their experiment or Active Global Model session (`GET /api/experiments/:id/client-script`).
+
+### 1. Finetuning / Auto Loop (`sentryfl_client_<id>.py`)
+
+Runs local DP-SGD epochs cleanly across all remaining federated rounds in sequence without leaving the client machine:
+
+```bash
+# HTTP server (Nginx port 80)
+python sentryfl_client_<short_id>.py \
+  --mode auto \
+  --server http://localhost \
+  --username <username> \
+  --password <password> \
+  --experiment <EXPERIMENT_ID> \
+  --data ./private_telemetry.csv \
+  --epochs 5 \
+  --share-stats
+
+# Self-signed HTTPS dev gateway (add --insecure)
+python sentryfl_client_<short_id>.py \
+  --mode finetune \
+  --server https://localhost \
+  --insecure \
+  --username <username> \
+  --password <password> \
+  --experiment <EXPERIMENT_ID> \
+  --data ./private_telemetry.csv \
+  --epochs 5
+```
+
+**Supported Flags:**
+- `--mode {predict,finetune,auto,mia}`: Operation mode (`auto` runs predict + multi-round local finetune & weight upload).
+- `--server`, `--experiment`, `--username`, `--password`: Target SentryFL API gateway and credentials.
+- `--data`: Local CSV telemetry file path (or `--demo-data` to generate `sample_client_telemetry.csv` locally).
+- `--epochs` (default `5`), `--rounds` (default: auto-run remaining rounds until completed), `--batch-size` (default `64`), `--lr` (default `0.015`).
+- `--train-scope {head,all}` (default `head`): Train only the DP-robust anomaly head or projection + head.
+- `--dp-sigma` (default `0.002`), `--dp-clip` (default `4.0`), `--no-dp-noise`: Client-side DP-SGD noise & L2 clip controls.
+- `--share-stats` / `--no-stats` (default: hidden): Opt in to sharing local loss/accuracy stats with the Admin dashboard, or upload weights only.
+- `--client-id`: Custom contributor/segment label reported in metrics (defaults to `--username`).
+- `--window-size`, `--stride`, `--threshold`, `--model`, `--scaler`, `--out`, `--out-csv`: Inference/checkpoint overrides.
+- `--insecure`: Bypass SSL verification for local self-signed `https://localhost` development certificates.
+
+### 2. Standalone Prediction (`sentryfl_predict_<id>.py`)
+
+Downloaded from **Scripts for Predictions** against the single **Active Global Model**:
+
+```bash
+python sentryfl_predict_<short_id>.py \
+  --data ./private_telemetry.csv \
+  --out predictions.json \
+  --out-csv predictions.csv
+```
+
+## Remote Client SDK (`sentryfl.client`)
+
+The repository also includes a subcommand-based Python remote client SDK:
+
+```bash
+python -m sentryfl.client login --server http://localhost --username <user> --password <pass>
+python -m sentryfl.client download --server http://localhost --username <user> --password <pass> --experiment <EXPERIMENT_ID>
+python -m sentryfl.client predict --model <EXPERIMENT_ID>-global-model.pt --data ./examples/sample_client_telemetry.csv
+python -m sentryfl.client auto --server http://localhost --username <user> --password <pass> --experiment <EXPERIMENT_ID> --data ./examples/sample_client_telemetry.csv --epochs 5
+python -m sentryfl.client request-mia --server http://localhost --username <user> --password <pass> --experiment <EXPERIMENT_ID> --note "Verify MIA after round"
+python -m sentryfl.client mia-reports --server http://localhost --username <user> --password <pass> --experiment <EXPERIMENT_ID>
 ```
 
 ## Commands

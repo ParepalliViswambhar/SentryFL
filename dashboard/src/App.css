@@ -475,31 +475,31 @@
 :root[data-color-mode="light"] .login-page {
   color: #0f172a;
   background:
-    radial-gradient(800px 650px at 8% 8%, rgba(15, 118, 110, 0.10), transparent 62%),
-    radial-gradient(700px 650px at 92% 92%, rgba(234, 88, 12, 0.08), transparent 64%),
-    #f3f5f2;
+    radial-gradient(880px 660px at 8% 8%, rgba(13, 148, 136, 0.12), transparent 60%),
+    radial-gradient(760px 660px at 92% 92%, rgba(79, 70, 229, 0.10), transparent 62%),
+    #f4f7fb;
 }
 
 :root[data-color-mode="light"] .login-shell {
-  border-color: rgba(15, 23, 42, 0.12);
+  border-color: rgba(15, 23, 42, 0.10);
   background: #ffffff;
-  box-shadow: 0 24px 64px -32px rgba(15, 23, 42, 0.22);
+  box-shadow: 0 28px 72px -34px rgba(15, 23, 42, 0.24);
 }
 
 :root[data-color-mode="light"] .login-story {
   background:
-    linear-gradient(155deg, #e7f3ef 0%, #f4f7f5 100%),
-    radial-gradient(circle at 20% 20%, rgba(15, 118, 110, 0.10), transparent 40%);
+    linear-gradient(155deg, #e6f6f4 0%, #eef2ff 100%),
+    radial-gradient(circle at 20% 20%, rgba(13, 148, 136, 0.12), transparent 42%);
 }
 
-:root[data-color-mode="light"] .login-story::before { border-color: rgba(15, 118, 110, 0.18); }
-:root[data-color-mode="light"] .login-story::after { border-color: rgba(234, 88, 12, 0.12); }
+:root[data-color-mode="light"] .login-story::before { border-color: rgba(13, 148, 136, 0.2); }
+:root[data-color-mode="light"] .login-story::after { border-color: rgba(79, 70, 229, 0.16); }
 
 :root[data-color-mode="light"] .login-brand-mark,
 :root[data-color-mode="light"] .login-panel-icon {
   color: #ffffff;
-  background: linear-gradient(135deg, #0f766e, #0d9488 65%, #ea580c);
-  box-shadow: 0 8px 20px -6px rgba(15, 118, 110, 0.35);
+  background: linear-gradient(135deg, #0f766e 0%, #0d9488 45%, #0284c7 100%);
+  box-shadow: 0 10px 24px -8px rgba(13, 148, 136, 0.42);
 }
 
 :root[data-color-mode="light"] .login-brand-name,
@@ -514,7 +514,7 @@
 :root[data-color-mode="light"] .login-feature > svg,
 :root[data-color-mode="light"] .login-product-label,
 :root[data-color-mode="light"] .login-register-prompt a {
-  color: #0f766e;
+  color: #0d9488;
 }
 
 :root[data-color-mode="light"] .login-eyebrow,
@@ -525,24 +525,25 @@
 :root[data-color-mode="light"] .login-panel-header p,
 :root[data-color-mode="light"] .login-trust-row,
 :root[data-color-mode="light"] .login-register-prompt {
-  color: #374843;
+  color: #475569;
 }
 
 :root[data-color-mode="light"] .login-telemetry-topline span {
-  color: #15803d;
+  color: #059669;
 }
 
 :root[data-color-mode="light"] .login-telemetry-graph span {
-  background: linear-gradient(180deg, #0f766e, rgba(15, 118, 110, 0.25));
+  background: linear-gradient(180deg, #0d9488, rgba(2, 132, 199, 0.25));
 }
 
 :root[data-color-mode="light"] .login-telemetry-card {
-  border-color: rgba(15, 23, 42, 0.12);
-  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 12px 26px -18px rgba(15, 23, 42, 0.18);
 }
 
 :root[data-color-mode="light"] .login-panel {
-  border-left-color: rgba(15, 23, 42, 0.10);
+  border-left-color: rgba(15, 23, 42, 0.08);
   background: #ffffff;
 }
 

@@ -10,12 +10,16 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
+import { alpha } from '@mui/material/styles';
 import RateReviewRoundedIcon from '@mui/icons-material/RateReviewRounded';
 import SendRoundedIcon from '@mui/icons-material/SendRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
-import { fetchFederatedExperiments, selectFederatedExperiments } from '../store/slices/experimentsSlice';
+import StarRoundedIcon from '@mui/icons-material/StarRounded';
+import StarBorderRoundedIcon from '@mui/icons-material/StarBorderRounded';
+import ForumRoundedIcon from '@mui/icons-material/ForumRounded';
+import { fetchGlobalModels, selectGlobalModels } from '../store/slices/experimentsSlice';
 import apiClient from '../api/client';
-import { PageHeader, Panel } from '../components/ui';
+import { EmptyState, PageHeader, Panel } from '../components/ui';
 
 const SENTIMENTS = [
   { value: 'working_well', label: 'Working Well', color: 'success' },
@@ -25,10 +29,24 @@ const SENTIMENTS = [
 
 const sentimentMeta = (val) => SENTIMENTS.find((s) => s.value === val) || { label: val, color: 'default' };
 
+function RatingStars({ value }) {
+  if (!value) return null;
+  return (
+    <Stack direction="row" spacing={0.25} sx={{ alignItems: 'center' }}>
+      {[1, 2, 3, 4, 5].map((idx) => (
+        idx <= value ? (
+          <StarRoundedIcon key={idx} sx={{ fontSize: 15, color: 'warning.main' }} />
+        ) : (
+          <StarBorderRoundedIcon key={idx} sx={{ fontSize: 15, color: 'text.disabled' }} />
+        )
+      ))}
+    </Stack>
+  );
+}
+
 const ModelFeedback = () => {
   const dispatch = useDispatch();
-  const experiments = useSelector(selectFederatedExperiments);
-  const [selectedExpId, setSelectedExpId] = useState('');
+  const experiments = useSelector(selectGlobalModels);
   const [roundNumber, setRoundNumber] = useState('');
   const [sentiment, setSentiment] = useState('needs_improvement');
   const [rating, setRating] = useState(3);
@@ -36,7 +54,7 @@ const ModelFeedback = () => {
   const [submitState, setSubmitState] = useState({ status: 'idle', message: '' });
   const [history, setHistory] = useState([]);
 
-  const activeExperiment = experiments.find((exp) => exp.id === selectedExpId) || experiments[0];
+  const activeExperiment = experiments[0];
   const expId = activeExperiment?.id;
   const expNameById = Object.fromEntries(experiments.map((exp) => [exp.id, exp.name || exp.id]));
 
@@ -50,7 +68,7 @@ const ModelFeedback = () => {
   }, []);
 
   useEffect(() => {
-    dispatch(fetchFederatedExperiments());
+    dispatch(fetchGlobalModels());
     loadFeedback();
   }, [dispatch, loadFeedback]);
 
@@ -87,52 +105,72 @@ const ModelFeedback = () => {
   };
 
   return (
-    <Box>
+    <Box className="sentry-page-enter">
       <PageHeader
+        eyebrow="Model Quality"
         title="Feedback of Model"
         subtitle="Report how the global model performs on your local data so the admin can keep or revert a round."
         icon={<RateReviewRoundedIcon />}
         actions={(
-          <Button size="small" variant="outlined" startIcon={<RefreshRoundedIcon />} onClick={loadFeedback}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<RefreshRoundedIcon />}
+            onClick={() => {
+              dispatch(fetchGlobalModels());
+              loadFeedback();
+            }}
+          >
             Refresh
           </Button>
         )}
       />
 
       <Stack spacing={3}>
-        <Panel title="Submit Global Model Feedback">
-          {experiments.length === 0 ? (
-            <Typography color="text.secondary">
-              No experiments available yet. Start an experiment first.
-            </Typography>
+        <Panel
+          title="Submit Global Model Feedback"
+          subtitle="Flag regressions or confirm healthy detection quality on your private telemetry."
+          icon={<RateReviewRoundedIcon />}
+        >
+          {!activeExperiment ? (
+            <EmptyState
+              icon={<RateReviewRoundedIcon fontSize="large" />}
+              title="No active global model yet"
+              description="Once an Active Global Model has at least one aggregated round, you can evaluate it and send feedback here."
+              sx={{ py: 3 }}
+            />
           ) : (
             <Box component="form" onSubmit={handleSubmit}>
-              <Stack spacing={2}>
+              <Stack spacing={2.25}>
                 {submitState.message && (
                   <Alert severity={submitState.status === 'error' ? 'error' : 'success'}>
                     {submitState.message}
                   </Alert>
                 )}
 
-                <TextField
-                  select
-                  fullWidth
-                  size="small"
-                  label="Experiment / Global Model"
-                  value={expId || ''}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedExpId(nextId);
-                    const picked = experiments.find((x) => x.id === nextId);
-                    setRoundNumber(picked ? String(picked.currentRound ?? 0) : '');
-                  }}
+                <Box
+                  sx={(theme) => ({
+                    p: 1.75,
+                    borderRadius: 2.5,
+                    border: `1px solid ${theme.palette.divider}`,
+                    bgcolor: theme.sentry?.isDark ? alpha('#0f172a', 0.45) : alpha(theme.palette.primary.main, 0.04),
+                  })}
                 >
-                  {experiments.map((exp) => (
-                    <MenuItem key={exp.id} value={exp.id}>
-                      {exp.name || exp.id} · Round {exp.currentRound ?? 0} ({exp.status})
-                    </MenuItem>
-                  ))}
-                </TextField>
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' } }}>
+                    <Box>
+                      <Typography variant="caption" color="text.secondary" fontWeight={700}>
+                        ACTIVE GLOBAL MODEL
+                      </Typography>
+                      <Typography variant="subtitle1" fontWeight={800}>
+                        {activeExperiment.name || activeExperiment.id}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        Dataset: {activeExperiment.config?.dataset || 'SMD'} · Current Checkpoint: Round {activeExperiment.currentRound ?? 0}
+                      </Typography>
+                    </Box>
+                    <Chip size="small" color="success" label="Active Global Model" />
+                  </Stack>
+                </Box>
 
                 <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
                   <TextField
@@ -194,35 +232,69 @@ const ModelFeedback = () => {
           )}
         </Panel>
 
-        <Panel title="My Submitted Feedback">
+        <Panel title="My Submitted Feedback" icon={<ForumRoundedIcon />}>
           {history.length === 0 ? (
-            <Typography color="text.secondary">
-              You have not submitted any model feedback yet.
-            </Typography>
+            <EmptyState
+              icon={<ForumRoundedIcon fontSize="large" />}
+              title="No feedback submitted yet"
+              description="Feedback you send to the administrator will be tracked here along with any round reverts."
+              sx={{ py: 3 }}
+            />
           ) : (
-            <Stack spacing={1.5}>
+            <Stack spacing={1.75}>
               {history.map((item) => {
                 const meta = sentimentMeta(item.sentiment);
                 return (
                   <Box
                     key={item.feedback_id}
-                    sx={{ p: 2, borderRadius: 2, bgcolor: 'action.hover', border: '1px solid', borderColor: 'divider' }}
+                    sx={(theme) => {
+                      const accent = theme.palette[meta.color]?.main || theme.palette.primary.main;
+                      return {
+                        p: 2.25,
+                        borderRadius: '14px',
+                        position: 'relative',
+                        overflow: 'hidden',
+                        bgcolor: theme.sentry?.isDark ? alpha('#0f172a', 0.55) : '#ffffff',
+                        border: `1px solid ${theme.palette.divider}`,
+                        '&::before': {
+                          content: '""',
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          bottom: 0,
+                          width: 4,
+                          bgcolor: accent,
+                        },
+                      };
+                    }}
                   >
-                    <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' }, mb: 1 }}>
+                    <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' }, mb: 1.25 }}>
                       <Box>
                         <Typography fontWeight={700}>
-                          Experiment: {item.experiment_name || expNameById[item.experiment_id] || item.experiment_id} {item.round_number != null ? `· Round ${item.round_number}` : ''}
+                          {item.experiment_name || expNameById[item.experiment_id] || item.experiment_id} {item.round_number != null ? `· Round ${item.round_number}` : ''}
                         </Typography>
-                        <Typography variant="caption" color="text.secondary">
-                          Submitted {new Date(item.created_at).toLocaleString()} {item.rating ? `· Rating ${item.rating}/5` : ''}
-                        </Typography>
+                        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mt: 0.25 }}>
+                          <Typography variant="caption" color="text.secondary">
+                            Submitted {new Date(item.created_at).toLocaleString()}
+                          </Typography>
+                          <RatingStars value={item.rating} />
+                        </Stack>
                       </Box>
-                      <Stack direction="row" spacing={1}>
+                      <Stack direction="row" spacing={0.75} sx={{ flexShrink: 0 }}>
                         <Chip size="small" label={meta.label} color={meta.color} />
                         {item.reverted && <Chip size="small" label="Model Reverted by Admin" color="info" />}
                       </Stack>
                     </Stack>
-                    <Typography variant="body2">{item.comment}</Typography>
+                    <Box
+                      sx={(t) => ({
+                        p: 1.5,
+                        borderRadius: '10px',
+                        bgcolor: t.sentry?.surfaceSubtle || 'action.hover',
+                        border: `1px solid ${t.palette.divider}`,
+                      })}
+                    >
+                      <Typography variant="body2">{item.comment}</Typography>
+                    </Box>
                     {item.admin_note && (
                       <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: 1 }}>
                         Admin note: {item.admin_note}

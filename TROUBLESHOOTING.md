@@ -883,10 +883,32 @@ print(f"Forward pass: OK, output shape: {output.shape}")
 
 ## Getting Additional Help
 
+### Issue 34: Edge Client TLS Verification Failed (`CERTIFICATE_VERIFY_FAILED`)
+
+**Symptom**:
+`ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self signed certificate` when running `sentryfl_client_<id>.py` against `https://localhost`.
+
+**Solution**:
+- Pass `--insecure` for local development with the Nginx self-signed cert:
+  ```bash
+  python sentryfl_client_<id>.py --mode auto --server https://localhost --insecure ...
+  ```
+- Or use `--server http://localhost` (Docker Compose binds Nginx HTTP on port `80`).
+
+### Issue 35: `403 Access Denied` on Old Models (`/model`, `/predict`, `/feedback`, `/finetune-session`)
+
+**Cause**:
+SentryFL enforces a single **Active Global Model** platform-wide. Non-owner clients cannot download, predict against, submit feedback for, or finetune older inactive models.
+
+**Solution**:
+- Use **Scripts for Predictions**, **Feedback of Model**, or **New Experiment** (`Finetune Active Global Model`) against the current Active Global Model, or ask an Admin to promote the desired model on the **Global Models** dashboard (`Set Active`).
+
+---
+
 If you encounter an issue not covered in this guide:
 
-1. **Check GitHub Issues**: https://github.com/your-org/SentryFL/issues
-2. **Search Discussions**: https://github.com/your-org/SentryFL/discussions
+1. **Check GitHub Issues**: https://github.com/ParepalliViswambhar/SentryFL/issues
+2. **Search Discussions**: https://github.com/ParepalliViswambhar/SentryFL/discussions
 3. **Enable Debug Logging**: Set `log_level: "DEBUG"` in config
 4. **Create Issue**: Include error message, config file, and system info
 

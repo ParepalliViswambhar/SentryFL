@@ -12,7 +12,12 @@ const axiosClient = require('../utils/axiosClient');
 const { authenticate, requireAdmin } = require('../middleware/authenticate');
 const { validateBody, validateParams, validateQuery } = require('../middleware/validation');
 const { asyncHandler, AppError } = require('../middleware/errorHandler');
-const { getExperiment: getPersistedExperiment, attachExperimentNames } = require('../services/experimentService');
+const {
+  getExperiment: getPersistedExperiment,
+  attachExperimentNames,
+  getActiveGlobalModelId,
+  resolveActiveGlobalModelId,
+} = require('../services/experimentService');
 const { logAction, AuditActionType } = require('../services/auditService');
 const miaReportService = require('../services/miaReportService');
 const { experimentCache } = require('./experiments');
@@ -146,6 +151,17 @@ router.post(
     const experiment = await resolveExperimentExists(experiment_id);
     if (!experiment) {
       throw new AppError('Experiment not found', 404, { experiment_id });
+    }
+    const ownerId = experiment.userId ?? experiment.user_id;
+    const isTest = process.env.NODE_ENV === 'test';
+    const activeGlobalId = isTest
+      ? (typeof getActiveGlobalModelId === 'function' ? await getActiveGlobalModelId() : null)
+      : (typeof resolveActiveGlobalModelId === 'function' ? await resolveActiveGlobalModelId() : null);
+    const isActiveGlobal = Boolean(activeGlobalId && experiment_id === activeGlobalId);
+    if (user.role !== 'admin' && ownerId !== user.userId && !isActiveGlobal) {
+      throw new AppError('Access denied: You do not have permission to request an MIA report for this experiment', 403, {
+        experiment_id,
+      });
     }
 
     const record = await miaReportService.createRequest({

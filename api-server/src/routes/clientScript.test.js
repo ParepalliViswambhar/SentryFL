@@ -7,9 +7,11 @@ jest.mock('../services/experimentService', () => ({
   listFederatedExperiments: jest.fn(async () => []),
   getExperiment: jest.fn(async (id) => ({
     experiment_id: id,
-    user_id: 'admin-1',
+    userId: 'user-1',
+    user_id: 'user-1',
     status: 'running',
-    config: { experiment_name: 'Collaborative Test Run', federation_mode: 'remote' },
+    current_round: 2,
+    config: { experiment_name: 'Isolated Client Run', federation_mode: 'remote' },
   })),
   updateExperiment: jest.fn(),
   deleteExperiment: jest.fn(),
@@ -76,5 +78,30 @@ describe('GET /api/experiments/:id/client-script', () => {
     expect(res.text).toContain('--no-stats');
     expect(res.text).toContain('clip_grad_norm_(trainable, grad_clip)');
     expect(res.text).toContain('waiting until ready');
+    expect(res.text).toContain('--rounds');
+    expect(res.text).toContain('--client-id');
+    expect(res.text).toContain('--stride');
+    expect(res.text).toContain('_is_loopback_https');
+    expect(res.text).toContain('expected_min_round');
+    expect(res.text).toContain('np.clip((proc - mean) / std, -8.0, 8.0)');
+    expect(res.text).toContain('F.smooth_l1_loss');
+    expect(res.text).toContain('n == "cls_head.3.weight"');
+  });
+
+  it('blocks other non-admin clients from downloading another user client script', async () => {
+    const otherClientToken = makeToken('user-2', 'client2', 'user');
+    const res = await request(app)
+      .get(`/api/experiments/${EXP_UUID}/client-script`)
+      .set('Authorization', `Bearer ${otherClientToken}`);
+    expect(res.status).toBe(403);
+  });
+
+  it('allows other authenticated clients to download mode=predict script for shared aggregated global models', async () => {
+    const otherClientToken = makeToken('user-2', 'client2', 'user');
+    const res = await request(app)
+      .get(`/api/experiments/${EXP_UUID}/client-script?mode=predict`)
+      .set('Authorization', `Bearer ${otherClientToken}`);
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('DEFAULT_MODE = "predict"');
   });
 });

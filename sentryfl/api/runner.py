@@ -93,6 +93,7 @@ class ExperimentRunner:
         self.trainer: Optional[MainTrainer] = None
         self.status = "pending"
         self.current_round = 0
+        self.created_at: float = time.time()
         self.start_time: Optional[float] = None
         self.end_time: Optional[float] = None
         self.error: Optional[str] = None
@@ -277,6 +278,7 @@ class ExperimentRunner:
                     "config": self.config.model_dump(mode="json") if hasattr(self.config, "model_dump") else {},
                     "status": self.status,
                     "current_round": self.current_round,
+                    "created_at": getattr(self, "created_at", self.start_time or time.time()),
                     "start_time": self.start_time,
                     "end_time": self.end_time,
                     "error": self.error,
@@ -355,12 +357,17 @@ class ExperimentRunner:
         try:
             data = json.loads(state_file.read_text(encoding="utf-8"))
             cfg = ExperimentConfig(**(data.get("config") or {}))
-            runner = cls(data["experiment_id"], cfg, trainer_factory=trainer_factory)
             restored_status = data.get("status", "pending")
             if getattr(cfg, "federation_mode", "simulated") == "simulated" and restored_status in ("pending", "running", "paused"):
                 restored_status = "stopped"
             elif getattr(cfg, "federation_mode", "simulated") == "remote" and restored_status == "pending":
                 restored_status = "running"
+            created_at = data.get("created_at") or data.get("start_time") or state_file.stat().st_mtime
+            if restored_status != "completed" and (time.time() - float(created_at)) >= 24 * 3600:
+                shutil.rmtree(state_dir, ignore_errors=True)
+                return None
+            runner = cls(data["experiment_id"], cfg, trainer_factory=trainer_factory)
+            runner.created_at = float(created_at)
             runner.status = restored_status
             runner.current_round = int(data.get("current_round") or 0)
             runner.start_time = data.get("start_time")
@@ -722,6 +729,7 @@ class ExperimentRunner:
             status=self.status,
             current_round=self.current_round,
             total_rounds=self.config.num_rounds,
+            created_at=getattr(self, "created_at", None),
             start_time=self.start_time,
             end_time=self.end_time,
             error=self.error,
@@ -1786,6 +1794,26 @@ class ExperimentRunner:
             "status": self.status,
             "revert_entry": revert_entry,
             "revert_history": list(self._revert_history),
+        }
+
+    def extend_rounds(self, additional_rounds: int = 3) -> Dict[str, Any]:
+        """Reopen/extend a remote global model so clients can finetune additional rounds onto it."""
+        extra = max(1, int(additional_rounds))
+        if self.status in ("paused", "stopped", "failed"):
+            raise ValueError(f"Experiment is currently '{self.status}' and cannot accept additional rounds")
+        with self._lock:
+            cur_round = int(self.current_round or 0)
+            base_total = max(cur_round, int(getattr(self.config, "num_rounds", 0) or 0))
+            new_total = base_total + extra
+            self.config.num_rounds = new_total
+            self.status = "running"
+            self.end_time = None
+        self.persist_state(save_weights=False)
+        return {
+            "experiment_id": self.experiment_id,
+            "status": self.status,
+            "current_round": cur_round,
+            "total_rounds": new_total,
         }
 
     def predict_csv_data(

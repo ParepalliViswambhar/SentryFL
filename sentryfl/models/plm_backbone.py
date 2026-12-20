@@ -334,7 +334,7 @@ class UnsupervisedAnomalyMixin:
         return (win_score - thr).clamp(-50.0, 50.0).unsqueeze(-1)
 
     def compute_unsupervised_loss(self, x: torch.Tensor) -> torch.Tensor:
-        return F.mse_loss(self.reconstruct(x), x)
+        return F.smooth_l1_loss(self.reconstruct(x), x, beta=1.0)
 
     @torch.no_grad()
     def calibrate_from_normal(

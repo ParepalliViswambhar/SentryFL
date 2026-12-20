@@ -560,6 +560,23 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _sanitize_for_json(result)
 
+    @router.post("/train/{experiment_id}/extend")
+    async def extend_experiment_rounds(experiment_id: str, request: Request):
+        """Extend target rounds on the Active Global Model for continuous client finetuning."""
+        runner = _get_runner(runners, experiment_id)
+        if not hasattr(runner, "extend_rounds"):
+            raise HTTPException(status_code=501, detail="Extending rounds is not supported by runner")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        extra = int(body.get("additional_rounds", 3) or 3)
+        try:
+            result = await asyncio.to_thread(runner.extend_rounds, additional_rounds=extra)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _sanitize_for_json(result)
+
     @router.post("/train/{experiment_id}/predict")
     async def predict_with_global_model(experiment_id: str, request: Request):
         """Run stateless local-test inference against the active global model."""

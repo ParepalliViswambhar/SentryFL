@@ -18,13 +18,37 @@ const {
   getExperiment: getPersistedExperiment,
   updateExperiment: updatePersistedExperiment,
   deleteExperiment: deletePersistedExperiment,
+  getActiveGlobalModelId,
+  setActiveGlobalModelId,
+  resolveActiveGlobalModelId,
+  createFinetuneSession,
+  listUserFinetuneSessions,
+  hasUserFinetuneSession,
+  deleteUserFinetuneSession,
 } = require('../services/experimentService');
+
+const safeGetActiveGlobalModelId = () =>
+  typeof getActiveGlobalModelId === 'function' ? getActiveGlobalModelId() : Promise.resolve(null);
+const safeSetActiveGlobalModelId = (id) =>
+  typeof setActiveGlobalModelId === 'function' ? setActiveGlobalModelId(id) : Promise.resolve(id);
+const safeResolveActiveGlobalModelId = (opts) =>
+  typeof resolveActiveGlobalModelId === 'function' ? resolveActiveGlobalModelId(opts) : Promise.resolve(null);
+const safeCreateFinetuneSession = (args) =>
+  typeof createFinetuneSession === 'function' ? createFinetuneSession(args) : Promise.resolve(null);
+const safeListUserFinetuneSessions = (uid) =>
+  typeof listUserFinetuneSessions === 'function' ? listUserFinetuneSessions(uid) : Promise.resolve([]);
+const safeHasUserFinetuneSession = (id, uid) =>
+  typeof hasUserFinetuneSession === 'function' ? hasUserFinetuneSession(id, uid) : Promise.resolve(false);
+const safeDeleteUserFinetuneSession = (id, uid) =>
+  typeof deleteUserFinetuneSession === 'function' ? deleteUserFinetuneSession(id, uid) : Promise.resolve(0);
 const {
   saveMetricRecord,
   getMetricRecords,
   deleteExperimentMetrics,
   deleteExperimentMetricsAfterRound,
+  getExperimentStatsSummaries,
 } = require('../services/metricsPersistenceService');
+const { cleanupExpiredExperiments } = require('../services/experimentCleanupService');
 const feedbackService = require('../services/feedbackService');
 const {
   experimentConfigSchema,
@@ -42,11 +66,28 @@ function invalidateExperimentListAndMetricCaches(id) {
     if (
       key.startsWith('experiments:list:') ||
       key.startsWith('experiments:federated:') ||
+      key.startsWith('experiments:global-models:') ||
       (id && key.startsWith(`metrics:${id}:`))
     ) {
       experimentCache.del(key);
     }
   });
+}
+
+async function resolveExperimentIfAvailable(id, { checkDbInTest = false } = {}) {
+  let experiment = experimentCache.get(`experiment:${id}`);
+  if (!experiment && (checkDbInTest || !isTestEnv())) {
+    experiment = await getPersistedExperiment(id);
+  }
+  if (!experiment) {
+    try {
+      const statusRes = await axiosClient.get(`/train/${id}/status`);
+      experiment = { experiment_id: id, ...statusRes.data };
+    } catch {
+      return null;
+    }
+  }
+  return experiment;
 }
 
 async function resolveExperimentForAuth(id) {
@@ -119,13 +160,47 @@ const experimentCache = new NodeCache({
  * @returns {boolean} True if user has access, false otherwise
  */
 function hasExperimentAccess(user, experiment) {
+  if (!user || !experiment) {
+    return false;
+  }
   // Admin has access to all experiments
   if (user.role === 'admin') {
     return true;
   }
 
-  // User can access their own experiments
-  return experiment.userId === user.userId;
+  // User can access only their own experiments
+  const ownerId = experiment.userId ?? experiment.user_id;
+  return Boolean(ownerId && ownerId === user.userId);
+}
+
+/**
+ * Aggregated remote federated models (at least 1 completed global round) can be
+ * consumed by any authenticated client for inference and feedback.
+ */
+function isSharedGlobalModel(experiment) {
+  if (!experiment) return false;
+  const mode = experiment.config?.federation_mode ?? experiment.federation_mode;
+  const round = Number(experiment.current_round ?? 0);
+  return mode === 'remote' && round >= 1;
+}
+
+async function hasGlobalModelConsumeAccess(user, experiment) {
+  if (hasExperimentAccess(user, experiment)) return true;
+  if (!user || !isSharedGlobalModel(experiment)) return false;
+  const activeId = await safeResolveActiveGlobalModelId();
+  if (activeId) {
+    return experiment.experiment_id === activeId;
+  }
+  return isTestEnv();
+}
+
+async function hasActiveGlobalFinetuneAccess(user, experiment) {
+  if (hasExperimentAccess(user, experiment)) return true;
+  if (!user || !isRemoteFederatedExperiment(experiment)) return false;
+  const activeId = isTestEnv()
+    ? await safeGetActiveGlobalModelId()
+    : await safeResolveActiveGlobalModelId();
+  return Boolean(activeId && experiment.experiment_id === activeId);
 }
 
 /**
@@ -364,6 +439,12 @@ router.get(
     const { status, limit, offset } = req.query;
     const user = req.user;
 
+    await cleanupExpiredExperiments({
+      experimentCache,
+      invalidateCaches: invalidateExperimentListAndMetricCaches,
+      wsServer: req.app?.locals?.wsServer,
+    });
+
     // Check cache first (include userId in cache key for user-specific filtering)
     const cacheKey = `experiments:list:${user.userId}:${status || 'all'}:${limit}:${offset}`;
     const cachedData = experimentCache.get(cacheKey);
@@ -451,6 +532,24 @@ router.get(
         console.warn('Runtime experiment refresh unavailable; returning persisted snapshots:', error.message);
       }
 
+      if (!isTestEnv() && experiments.length > 0) {
+        const [statsMap, activeGlobalModelId] = await Promise.all([
+          getExperimentStatsSummaries(experiments.map((e) => e.experiment_id)),
+          safeResolveActiveGlobalModelId(),
+        ]);
+        experiments = experiments.map((exp) => ({
+          ...exp,
+          is_active_global: Boolean(activeGlobalModelId && exp.experiment_id === activeGlobalModelId),
+          stats_summary: statsMap.get(exp.experiment_id) || {
+            stats_shared: false,
+            latest_loss: null,
+            latest_accuracy: null,
+            latest_round: exp.current_round ?? 0,
+            rounds_uploaded: 0,
+          },
+        }));
+      }
+
       const total = experiments.length;
 
       // Update cache for each experiment
@@ -481,16 +580,42 @@ router.get(
   })
 );
 
-const sanitizeFederatedExperiment = (exp) => {
+const computeExpiryTimestamp = (exp) => {
+  if (!exp || exp.status === 'completed' || !exp.created_at) {
+    return null;
+  }
+  const createdMs = new Date(exp.created_at).getTime();
+  if (Number.isNaN(createdMs)) return null;
+  return new Date(createdMs + 24 * 60 * 60 * 1000).toISOString();
+};
+
+const sanitizeFederatedExperiment = (exp, statsSummary = null, activeGlobalModelId = null, viewerUserId = null) => {
   const cfg = exp.config || {};
+  const ownerId = exp.userId ?? exp.user_id;
+  const isOwner = Boolean(viewerUserId && ownerId === viewerUserId);
   return {
     experiment_id: exp.experiment_id,
-    experiment_name: cfg.experiment_name || exp.experiment_name,
+    experiment_name: exp.session_name || cfg.experiment_name || exp.experiment_name,
+    is_owner: isOwner,
+    is_active_global: Boolean(activeGlobalModelId && exp.experiment_id === activeGlobalModelId),
+    ...(exp.session_name ? { session_name: exp.session_name } : {}),
+    ...(exp.requested_rounds != null ? { requested_rounds: exp.requested_rounds } : {}),
+    ...(isOwner ? { userId: ownerId, username: exp.username } : {}),
     status: exp.status,
     current_round: exp.current_round ?? 0,
     total_rounds: exp.total_rounds ?? cfg.num_rounds ?? 0,
     created_at: exp.created_at,
     updated_at: exp.updated_at,
+    expires_at: computeExpiryTimestamp(exp),
+    stats_summary: isOwner && statsSummary
+      ? statsSummary
+      : {
+          stats_shared: false,
+          latest_loss: null,
+          latest_accuracy: null,
+          latest_round: isOwner ? (statsSummary?.latest_round ?? exp.current_round ?? 0) : (exp.current_round ?? 0),
+          rounds_uploaded: isOwner ? (statsSummary?.rounds_uploaded ?? 0) : 0,
+        },
     config: {
       experiment_name: cfg.experiment_name || exp.experiment_name,
       description: cfg.description,
@@ -498,8 +623,46 @@ const sanitizeFederatedExperiment = (exp) => {
       model_type: cfg.model_type,
       federation_mode: cfg.federation_mode || exp.federation_mode || 'remote',
       num_rounds: cfg.num_rounds ?? exp.total_rounds,
+      local_epochs: cfg.local_epochs,
       epsilon: cfg.epsilon,
       delta: cfg.delta,
+      clip_norm: cfg.clip_norm,
+    },
+  };
+};
+
+const sanitizeGlobalModel = (exp, statsSummary = null, viewerUserId = null, isActiveGlobal = true) => {
+  const cfg = exp.config || {};
+  const ownerId = exp.userId ?? exp.user_id;
+  return {
+    experiment_id: exp.experiment_id,
+    experiment_name: cfg.experiment_name || exp.experiment_name,
+    is_owner: Boolean(viewerUserId && ownerId === viewerUserId),
+    is_active_global: Boolean(isActiveGlobal),
+    status: exp.status,
+    current_round: exp.current_round ?? 0,
+    total_rounds: exp.total_rounds ?? cfg.num_rounds ?? 0,
+    created_at: exp.created_at,
+    updated_at: exp.updated_at,
+    expires_at: computeExpiryTimestamp(exp),
+    stats_summary: statsSummary || {
+      stats_shared: false,
+      latest_loss: null,
+      latest_accuracy: null,
+      latest_round: exp.current_round ?? 0,
+      rounds_uploaded: 0,
+    },
+    config: {
+      experiment_name: cfg.experiment_name || exp.experiment_name,
+      description: cfg.description,
+      dataset: cfg.dataset,
+      model_type: cfg.model_type,
+      federation_mode: cfg.federation_mode || exp.federation_mode || 'remote',
+      num_rounds: cfg.num_rounds ?? exp.total_rounds,
+      local_epochs: cfg.local_epochs,
+      epsilon: cfg.epsilon,
+      delta: cfg.delta,
+      clip_norm: cfg.clip_norm,
     },
   };
 };
@@ -507,11 +670,140 @@ const sanitizeFederatedExperiment = (exp) => {
 const isRemoteFederatedExperiment = (exp) =>
   (exp?.config?.federation_mode ?? exp?.federation_mode) === 'remote';
 
+async function loadMergedRemoteExperiments({
+  user,
+  status,
+  limit,
+  offset,
+  includeSharedGlobalModels = false,
+}) {
+  const isAdmin = user.role === 'admin';
+  const explicitActiveId = await safeGetActiveGlobalModelId();
+  const activeGlobalModelId = explicitActiveId || (await safeResolveActiveGlobalModelId());
+
+  const persisted = process.env.NODE_ENV === 'test'
+    ? []
+    : await listPersistedFederatedExperiments({
+        userId: user.userId,
+        isAdmin: isAdmin || includeSharedGlobalModels,
+        status,
+        limit,
+        offset,
+      });
+
+  const persistedRemote = persisted.filter(isRemoteFederatedExperiment);
+  const persistedIds = new Set(persistedRemote.map((p) => p.experiment_id));
+
+  // For Old Experiments isolation: only include experiments owned by user PLUS active global model if this client triggered a finetune session
+  let userSessionsByExp = new Map();
+  if (!includeSharedGlobalModels && !isAdmin) {
+    const userSessions = await safeListUserFinetuneSessions(user.userId);
+    for (const s of userSessions) {
+      if (!userSessionsByExp.has(s.experiment_id)) {
+        userSessionsByExp.set(s.experiment_id, s);
+      }
+    }
+    if (!isTestEnv() && activeGlobalModelId && userSessionsByExp.has(activeGlobalModelId) && !persistedIds.has(activeGlobalModelId)) {
+      const activeExp = await getPersistedExperiment(activeGlobalModelId);
+      if (activeExp && isRemoteFederatedExperiment(activeExp)) {
+        persistedRemote.push(activeExp);
+        persistedIds.add(activeExp.experiment_id);
+      }
+    }
+  }
+
+  let rawExperiments = persistedRemote;
+
+  const testEnv = isTestEnv();
+  try {
+    const response = await axiosClient.get('/train', {
+      params: { status, limit: Math.max(limit || 50, 500), offset: 0 },
+    });
+    const runtimeList = response.data.experiments || [];
+    const runtimeById = new Map(runtimeList.map((e) => [e.experiment_id, e]));
+    const visibleRuntime = runtimeList.filter((rt) => {
+      if (!isRemoteFederatedExperiment(rt)) return false;
+      if (isAdmin || persistedIds.has(rt.experiment_id)) return true;
+      const ownerId = rt.userId ?? rt.user_id;
+      if (ownerId === user.userId) return true;
+      if (!includeSharedGlobalModels) {
+        return Boolean(activeGlobalModelId && rt.experiment_id === activeGlobalModelId && userSessionsByExp.has(rt.experiment_id));
+      }
+      if (activeGlobalModelId) return rt.experiment_id === activeGlobalModelId;
+      return isSharedGlobalModel(rt);
+    });
+    const seenIds = new Set();
+    const merged = [];
+
+    for (const p of persistedRemote) {
+      seenIds.add(p.experiment_id);
+      const rt = runtimeById.get(p.experiment_id);
+      merged.push({
+        ...(rt
+          ? {
+              ...p,
+              status: rt.status ?? p.status,
+              current_round: rt.current_round ?? p.current_round,
+              total_rounds: rt.total_rounds ?? p.total_rounds,
+            }
+          : p),
+        ...(testEnv ? {} : { runtime_available: Boolean(rt) }),
+      });
+    }
+
+    for (const rt of visibleRuntime) {
+      if (!seenIds.has(rt.experiment_id)) {
+        merged.push({
+          ...rt,
+          ...(testEnv ? {} : { runtime_available: true }),
+        });
+      }
+    }
+
+    rawExperiments = merged;
+  } catch {
+    // Fallback to persisted list when runtime backend is busy
+  }
+
+  if (includeSharedGlobalModels) {
+    // Enforce strictly 1 Active Global Model across all clients for predictions, feedback, and finetuning
+    if (activeGlobalModelId) {
+      rawExperiments = rawExperiments.filter((exp) => exp.experiment_id === activeGlobalModelId);
+    } else {
+      const aggregated = rawExperiments
+        .filter((exp) => isSharedGlobalModel(exp))
+        .sort((a, b) => new Date(b.updated_at || b.created_at || 0) - new Date(a.updated_at || a.created_at || 0));
+      rawExperiments = aggregated.slice(0, 1);
+    }
+  } else if (!isAdmin) {
+    rawExperiments = rawExperiments.map((exp) => {
+      const session = userSessionsByExp.get(exp.experiment_id);
+      if (session && (exp.userId ?? exp.user_id) !== user.userId) {
+        return {
+          ...exp,
+          session_name: session.session_name,
+          requested_rounds: session.requested_rounds,
+        };
+      }
+      return exp;
+    });
+  }
+
+  const statsMap = await getExperimentStatsSummaries(rawExperiments.map((e) => e.experiment_id));
+  const sorted = rawExperiments.sort(
+    (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+  );
+  return sorted.map((exp) => ({
+    ...(includeSharedGlobalModels
+      ? sanitizeGlobalModel(exp, statsMap.get(exp.experiment_id), user.userId, true)
+      : sanitizeFederatedExperiment(exp, statsMap.get(exp.experiment_id), activeGlobalModelId, user.userId)),
+    ...(testEnv ? {} : { runtime_available: Boolean(exp.runtime_available) }),
+  }));
+}
+
 /**
  * GET /api/experiments/federated
- * List collaborative remote federated experiments open for authenticated client
- * participation (model download, local training/inference, and weight upload).
- * Excludes private/simulated runs and owner details.
+ * List remote federated experiments belonging to the authenticated user (or all for admin).
  */
 router.get(
   '/federated',
@@ -519,7 +811,15 @@ router.get(
   validateQuery(experimentQuerySchema),
   asyncHandler(async (req, res) => {
     const { status, limit, offset } = req.query;
-    const cacheKey = `experiments:federated:${status || 'all'}:${limit}:${offset}`;
+    const user = req.user;
+
+    await cleanupExpiredExperiments({
+      experimentCache,
+      invalidateCaches: invalidateExperimentListAndMetricCaches,
+      wsServer: req.app?.locals?.wsServer,
+    });
+
+    const cacheKey = `experiments:federated:${user.userId}:${user.role}:${status || 'all'}:${limit}:${offset}`;
     const cachedData = experimentCache.get(cacheKey);
     if (cachedData) {
       return res.status(200).json({
@@ -529,48 +829,65 @@ router.get(
       });
     }
 
-    const persisted = process.env.NODE_ENV === 'test'
-      ? []
-      : await listPersistedFederatedExperiments({ status, limit, offset });
+    const experiments = await loadMergedRemoteExperiments({
+      user,
+      status,
+      limit,
+      offset,
+      includeSharedGlobalModels: false,
+    });
 
-    let experiments = persisted.filter(isRemoteFederatedExperiment).map(sanitizeFederatedExperiment);
-    try {
-      const response = await axiosClient.get('/train', { params: { status, limit: Math.max(limit || 50, 500), offset: 0 } });
-      const runtimeList = response.data.experiments || [];
-      const runtimeById = new Map(runtimeList.map((e) => [e.experiment_id, e]));
-      const remoteRuntime = runtimeList.filter(isRemoteFederatedExperiment);
-      const seenIds = new Set();
-      const merged = [];
+    const responseData = {
+      experiments,
+      total: experiments.length,
+      limit,
+      offset,
+    };
+    experimentCache.set(cacheKey, responseData, 10);
 
-      const testEnv = isTestEnv();
-      for (const p of persisted) {
-        if (!isRemoteFederatedExperiment(p)) continue;
-        seenIds.add(p.experiment_id);
-        const rt = runtimeById.get(p.experiment_id);
-        const base = sanitizeFederatedExperiment(
-          rt
-            ? {
-                ...p,
-                status: rt.status ?? p.status,
-                current_round: rt.current_round ?? p.current_round,
-                total_rounds: rt.total_rounds ?? p.total_rounds,
-              }
-            : p
-        );
-        merged.push(testEnv ? base : { ...base, runtime_available: Boolean(rt) });
-      }
+    return res.status(200).json({
+      ...responseData,
+      cached: false,
+      timestamp: new Date().toISOString(),
+    });
+  })
+);
 
-      for (const rt of remoteRuntime) {
-        if (!seenIds.has(rt.experiment_id)) {
-          const base = sanitizeFederatedExperiment(rt);
-          merged.push(testEnv ? base : { ...base, runtime_available: true });
-        }
-      }
+/**
+ * GET /api/experiments/global-models
+ * List aggregated shared Global Models usable by any authenticated client for prediction and feedback.
+ */
+router.get(
+  '/global-models',
+  authenticate,
+  validateQuery(experimentQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { status, limit, offset } = req.query;
+    const user = req.user;
 
-      experiments = merged;
-    } catch (err) {
-      // Fallback to persisted list when runtime backend is busy
+    await cleanupExpiredExperiments({
+      experimentCache,
+      invalidateCaches: invalidateExperimentListAndMetricCaches,
+      wsServer: req.app?.locals?.wsServer,
+    });
+
+    const cacheKey = `experiments:global-models:${user.userId}:${user.role}:${status || 'all'}:${limit}:${offset}`;
+    const cachedData = experimentCache.get(cacheKey);
+    if (cachedData) {
+      return res.status(200).json({
+        ...cachedData,
+        cached: true,
+        timestamp: new Date().toISOString(),
+      });
     }
+
+    const experiments = await loadMergedRemoteExperiments({
+      user,
+      status,
+      limit,
+      offset,
+      includeSharedGlobalModels: true,
+    });
 
     const responseData = {
       experiments,
@@ -746,8 +1063,19 @@ router.delete(
       }
     }
 
-    // Check authorization: owner or admin only (Requirement 38.4)
+    // Check authorization: owner/admin deletes experiment; non-owner finetune participant removes only their own session
     if (!hasExperimentAccess(user, experiment)) {
+      const hasSession = await safeHasUserFinetuneSession(id, user.userId);
+      if (hasSession) {
+        await safeDeleteUserFinetuneSession(id, user.userId);
+        invalidateExperimentListAndMetricCaches(id);
+        return res.status(200).json({
+          message: 'Removed your finetuning session from Old Experiments',
+          experiment_id: id,
+          session_removed: true,
+        });
+      }
+
       await logAction({
         userId: user.userId,
         username: user.username,
@@ -1331,24 +1659,11 @@ router.get(
   asyncHandler(async (req, res) => {
     const { id } = req.params;
     const user = req.user;
-    let experiment = experimentCache.get(`experiment:${id}`);
-    if (!experiment) {
-      experiment = await getPersistedExperiment(id);
-    }
-    if (!experiment) {
-      try {
-        const statusRes = await axiosClient.get(`/train/${id}/status`);
-        experiment = { experiment_id: id, userId: user.userId, ...statusRes.data };
-      } catch (e) {
-        // proceed to model fetch
-      }
-    }
-
-    // Only admin/owner or collaborative remote clients may download the global model
     if (!user) {
       throw new AppError('Authentication required to download model', 401);
     }
-    if (experiment && !isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+    const experiment = await resolveExperimentIfAvailable(id, { checkDbInTest: true });
+    if (experiment && !(await hasGlobalModelConsumeAccess(user, experiment))) {
       throw new AppError('Access denied: You do not have permission to download this experiment model', 403, {
         experiment_id: id,
       });
@@ -1463,7 +1778,11 @@ router.get(
       }
     }
 
-    if (!isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(req.user, experiment)) {
+    const requestedMode = req.query.mode === 'predict' ? 'predict' : '';
+    const hasScriptAccess = requestedMode === 'predict'
+      ? await hasGlobalModelConsumeAccess(req.user, experiment)
+      : await hasActiveGlobalFinetuneAccess(req.user, experiment);
+    if (!hasScriptAccess) {
       throw new AppError('Access denied: You do not have permission to access this experiment script', 403, {
         experiment_id: id,
       });
@@ -1473,7 +1792,6 @@ router.get(
     const hostHeader = (req.get('x-forwarded-host') || req.get('host') || 'localhost').split(',')[0].trim();
     const serverUrl = `${protoHeader}://${hostHeader}`;
     const experimentName = experiment.experiment_name || experiment.config?.experiment_name || id;
-    const requestedMode = req.query.mode === 'predict' ? 'predict' : '';
     const scriptBody = buildClientScript({
       experimentId: id,
       experimentName,
@@ -1572,13 +1890,15 @@ function redactHiddenTrainingMetrics(training = []) {
   });
 }
 
-function sanitizeMetricsForClient(username, training, communication) {
+function sanitizeMetricsForClient(username, training, communication, isOwner = false) {
   const ownId = username;
   const filteredTraining = redactHiddenTrainingMetrics(training).map((entry) => {
     const stripRecord = (rec = {}) => {
-      const ownMetrics = Array.isArray(rec.client_metrics)
-        ? rec.client_metrics.filter((c) => c.client_id === ownId)
-        : [];
+      const clients = Array.isArray(rec.client_metrics) ? rec.client_metrics : [];
+      const ownMetrics =
+        clients.length === 1 && isOwner
+          ? clients
+          : clients.filter((c) => c.client_id === ownId);
       const { client_loss, client_ledger, ...rest } = rec;
       return { ...rest, client_metrics: ownMetrics };
     };
@@ -1620,15 +1940,15 @@ router.get(
     try {
       const [statusRes, trainRes, privRes, commRes] = await Promise.all([
         axiosClient.get(`/train/${id}/status`),
-        axiosClient.get(`/train/${id}/metrics/training`, { params: { limit: 100, offset: 0 } }),
-        axiosClient.get(`/train/${id}/metrics/privacy`, { params: { limit: 100, offset: 0 } }),
-        axiosClient.get(`/train/${id}/metrics/communication`, { params: { limit: 100, offset: 0 } }),
+        axiosClient.get(`/train/${id}/metrics/training`, { params: { limit: 500, offset: 0 } }),
+        axiosClient.get(`/train/${id}/metrics/privacy`, { params: { limit: 500, offset: 0 } }),
+        axiosClient.get(`/train/${id}/metrics/communication`, { params: { limit: 500, offset: 0 } }),
       ]);
 
       const statusData = statusRes.data || {};
       const mergedExp = experimentRecord ? { ...experimentRecord, ...statusData, experiment_id: id } : { ...statusData, experiment_id: id };
 
-      if (!isRemoteFederatedExperiment(mergedExp) && !hasExperimentAccess(user, mergedExp)) {
+      if (!(await hasActiveGlobalFinetuneAccess(user, mergedExp))) {
         throw new AppError('Access denied: You do not have permission to view this experiment', 403, {
           experiment_id: id,
         });
@@ -1637,9 +1957,10 @@ router.get(
       let training = trainRes.data?.metrics || [];
       let communication = commRes.data?.metrics || [];
       const privacy = privRes.data?.metrics || [];
+      const isOwner = Boolean((mergedExp.userId ?? mergedExp.user_id) === user.userId);
 
       if (user.role !== 'admin') {
-        ({ training, communication } = sanitizeMetricsForClient(user.username, training, communication));
+        ({ training, communication } = sanitizeMetricsForClient(user.username, training, communication, isOwner));
       } else {
         training = redactHiddenTrainingMetrics(training);
       }
@@ -1658,7 +1979,7 @@ router.get(
       if (error instanceof AppError) throw error;
       if (error.response?.status === 404) {
         if (!isTestEnv() && experimentRecord) {
-          if (!isRemoteFederatedExperiment(experimentRecord) && !hasExperimentAccess(user, experimentRecord)) {
+          if (!(await hasActiveGlobalFinetuneAccess(user, experimentRecord))) {
             throw new AppError('Access denied: You do not have permission to view this experiment', 403, {
               experiment_id: id,
             });
@@ -1706,19 +2027,8 @@ router.post(
     const { id } = req.params;
     const user = req.user;
 
-    let experiment = experimentCache.get(`experiment:${id}`);
-    if (!experiment && !isTestEnv()) {
-      experiment = await getPersistedExperiment(id);
-    }
-    if (!experiment) {
-      try {
-        const statusRes = await axiosClient.get(`/train/${id}/status`);
-        experiment = { experiment_id: id, ...statusRes.data };
-      } catch (e) {
-        // Let backend upload handler report 404 if not found
-      }
-    }
-    if (experiment && !isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+    const experiment = await resolveExperimentIfAvailable(id);
+    if (experiment && !(await hasActiveGlobalFinetuneAccess(user, experiment))) {
       throw new AppError('Access denied: You do not have permission to upload to this experiment', 403, {
         experiment_id: id,
       });
@@ -1818,8 +2128,17 @@ router.post(
  */
 router.post(
   '/:id/clients/update',
+  authenticate,
+  validateParams(experimentIdSchema),
   asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const user = req.user;
+    const experiment = await resolveExperimentIfAvailable(id);
+    if (experiment && !hasExperimentAccess(user, experiment)) {
+      throw new AppError('Access denied: You do not have permission to update this experiment', 403, {
+        experiment_id: id,
+      });
+    }
     const authHeader = req.headers.authorization;
     try {
       const response = await axiosClient.post(`/api/train/${id}/clients/update`, req.body, {
@@ -1862,8 +2181,17 @@ router.post(
  */
 router.post(
   '/:id/clients/enroll',
+  authenticate,
+  validateParams(experimentIdSchema),
   asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const user = req.user;
+    const experiment = await resolveExperimentIfAvailable(id);
+    if (experiment && !hasExperimentAccess(user, experiment)) {
+      throw new AppError('Access denied: You do not have permission to enroll in this experiment', 403, {
+        experiment_id: id,
+      });
+    }
     try {
       const response = await axiosClient.post(`/api/train/${id}/clients/enroll`, req.body);
       return res.status(200).json(response.data);
@@ -1886,6 +2214,13 @@ router.post(
   validateParams(experimentIdSchema),
   asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const user = req.user;
+    const experiment = await resolveExperimentIfAvailable(id);
+    if (experiment && !hasExperimentAccess(user, experiment)) {
+      throw new AppError('Access denied: You do not have permission to aggregate this experiment', 403, {
+        experiment_id: id,
+      });
+    }
     try {
       const response = await axiosClient.post(`/api/train/${id}/aggregate`);
       if (response.data?.status === 'aggregated' && response.data?.round != null) {
@@ -1938,7 +2273,7 @@ router.get(
       const response = await axiosClient.get(`/train/${id}/versions`);
       const data = response.data || {};
       const mergedExp = experiment ? { ...experiment, ...data, experiment_id: id } : { ...data, experiment_id: id };
-      if (!isRemoteFederatedExperiment(mergedExp) && !hasExperimentAccess(user, mergedExp)) {
+      if (!hasExperimentAccess(user, mergedExp)) {
         throw new AppError('Access denied: You do not have permission to view this model', 403, {
           experiment_id: id,
         });
@@ -1963,7 +2298,7 @@ router.get(
       if (error instanceof AppError) throw error;
       if (error.response?.status === 404) {
         if (!isTestEnv() && experiment) {
-          if (!isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+          if (!hasExperimentAccess(user, experiment)) {
             throw new AppError('Access denied: You do not have permission to view this model', 403, {
               experiment_id: id,
             });
@@ -2126,11 +2461,8 @@ router.post(
   asyncHandler(async (req, res) => {
     const { id } = req.params;
     const user = req.user;
-    let experiment = experimentCache.get(`experiment:${id}`);
-    if (!experiment) {
-      experiment = await getPersistedExperiment(id);
-    }
-    if (experiment && !isRemoteFederatedExperiment(experiment) && !hasExperimentAccess(user, experiment)) {
+    const experiment = await resolveExperimentIfAvailable(id);
+    if (experiment && !(await hasGlobalModelConsumeAccess(user, experiment))) {
       throw new AppError('Access denied: you do not have permission to predict with this experiment', 403, {
         experiment_id: id,
       });
@@ -2312,6 +2644,187 @@ router.post(
     return res.status(200).json({
       message: 'Callback received',
       experiment_id: experimentId,
+    });
+  })
+);
+
+/**
+ * POST /api/experiments/:id/set-active
+ * Admin designates the single Active Global Model used by all clients for predictions, feedback, and finetuning.
+ */
+router.post(
+  '/:id/set-active',
+  authenticate,
+  requireAdmin,
+  validateParams(experimentIdSchema),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const user = req.user;
+    const experiment = await resolveExperimentIfAvailable(id, { checkDbInTest: true });
+    if (!experiment) {
+      throw new AppError('Experiment not found', 404, { experiment_id: id });
+    }
+    if (!isRemoteFederatedExperiment(experiment)) {
+      throw new AppError('Only remote federated experiments can be set as the Active Global Model', 400, {
+        experiment_id: id,
+      });
+    }
+
+    await safeSetActiveGlobalModelId(id);
+    invalidateExperimentListAndMetricCaches();
+
+    await logAction({
+      userId: user.userId,
+      username: user.username,
+      action: 'GLOBAL_MODEL_SET_ACTIVE',
+      resourceType: 'experiment',
+      resourceId: id,
+      metadata: {
+        experimentName: experiment.config?.experiment_name || experiment.experiment_name || id,
+      },
+      ipAddress: req.ip,
+      success: true,
+    });
+
+    return res.status(200).json({
+      experiment_id: id,
+      is_active_global: true,
+      active_global_model_id: id,
+      message: 'Active Global Model updated for all clients',
+    });
+  })
+);
+
+/**
+ * POST /api/experiments/:id/finetune-session
+ * Start/extend a per-client finetuning session that aggregates updates directly into the Active Global Model.
+ */
+router.post(
+  '/:id/finetune-session',
+  authenticate,
+  validateParams(experimentIdSchema),
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const user = req.user;
+    const experiment = await resolveExperimentIfAvailable(id, { checkDbInTest: true });
+    if (!experiment) {
+      throw new AppError('Experiment not found', 404, { experiment_id: id });
+    }
+    if (!(await hasActiveGlobalFinetuneAccess(user, experiment))) {
+      throw new AppError('Access denied: Finetuning is allowed only on the current Active Global Model', 403, {
+        experiment_id: id,
+      });
+    }
+
+    const rawRounds = Number(req.body?.additional_rounds ?? req.body?.num_rounds ?? 3);
+    const additionalRounds = Number.isInteger(rawRounds) && rawRounds >= 1 && rawRounds <= 50 ? rawRounds : 3;
+    const rawEpochs = Number(req.body?.local_epochs ?? 5);
+    const localEpochs = Number.isInteger(rawEpochs) && rawEpochs >= 1 && rawEpochs <= 20 ? rawEpochs : 5;
+    const sessionName = typeof req.body?.session_name === 'string' && req.body.session_name.trim()
+      ? req.body.session_name.trim().slice(0, 140)
+      : `${user.username} Finetune (+${additionalRounds} rounds)`;
+
+    let extendedData;
+    try {
+      const pyRes = await axiosClient.post(`/api/train/${id}/extend`, {
+        additional_rounds: additionalRounds,
+      });
+      extendedData = pyRes.data || {};
+    } catch (error) {
+      if (error.response?.status === 404) {
+        throw new AppError('Global model runtime not found for this experiment', 404, { experiment_id: id });
+      }
+      if (error.response?.status === 409) {
+        throw new AppError(error.response.data?.detail || 'Global model cannot currently be extended', 409, {
+          experiment_id: id,
+        });
+      }
+      throw error;
+    }
+
+    const nextTotal = extendedData.total_rounds ?? ((experiment.total_rounds ?? experiment.current_round ?? 0) + additionalRounds);
+    const curRound = extendedData.current_round ?? experiment.current_round ?? 0;
+
+    const cacheKey = `experiment:${id}`;
+    const existing = experimentCache.get(cacheKey) || experiment;
+    experimentCache.set(
+      cacheKey,
+      {
+        ...existing,
+        status: 'running',
+        current_round: curRound,
+        total_rounds: nextTotal,
+        end_time: null,
+        updated_at: new Date().toISOString(),
+      },
+      300
+    );
+    invalidateExperimentListAndMetricCaches(id);
+
+    if (!isTestEnv()) {
+      try {
+        await updatePersistedExperiment(id, {
+          status: 'running',
+          total_rounds: nextTotal,
+          end_time: null,
+        });
+      } catch {
+        // non-fatal if not persisted via Node API
+      }
+    }
+
+    const session = await safeCreateFinetuneSession({
+      sessionId: uuidv4(),
+      experimentId: id,
+      userId: user.userId,
+      username: user.username,
+      sessionName,
+      requestedRounds: additionalRounds,
+      startRound: curRound,
+      localEpochs,
+    });
+
+    const wsServer = req.app.locals.wsServer;
+    if (wsServer && typeof wsServer.broadcastExperimentStatusChange === 'function') {
+      wsServer.broadcastExperimentStatusChange(id, {
+        status: 'running',
+        currentRound: curRound,
+        totalRounds: nextTotal,
+        message: `${user.username} scheduled +${additionalRounds} finetuning rounds on the Active Global Model`,
+      });
+    }
+
+    await logAction({
+      userId: user.userId,
+      username: user.username,
+      action: AuditActionType.EXPERIMENT_START,
+      resourceType: 'experiment',
+      resourceId: id,
+      metadata: {
+        session_name: sessionName,
+        additional_rounds: additionalRounds,
+        local_epochs: localEpochs,
+        total_rounds: nextTotal,
+      },
+      ipAddress: req.ip,
+      success: true,
+    });
+
+    return res.status(201).json({
+      experiment_id: id,
+      experiment_name: sessionName,
+      config: {
+        ...(experiment.config || {}),
+        local_epochs: localEpochs,
+        num_rounds: nextTotal,
+      },
+      status: 'running',
+      current_round: curRound,
+      total_rounds: nextTotal,
+      is_active_global: true,
+      is_owner: (experiment.userId ?? experiment.user_id) === user.userId,
+      session,
+      message: `Added +${additionalRounds} finetuning rounds onto the Active Global Model.`,
     });
   })
 );

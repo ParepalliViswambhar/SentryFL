@@ -1,9 +1,7 @@
 /**
  * Register Page Component
  *
- * Account creation page for new users. Mirrors the Login page and posts to the
- * API server's POST /api/auth/register endpoint via the `register` thunk, which
- * stores the returned JWT and authenticates the session on success.
+ * Account creation page matching the split-screen Login aesthetic.
  */
 
 import { useState } from 'react';
@@ -15,7 +13,6 @@ import {
   Typography,
   TextField,
   Button,
-  Container,
   Alert,
   Link,
   IconButton,
@@ -25,13 +22,13 @@ import {
 import PersonAddIcon from '@mui/icons-material/PersonAddOutlined';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
+import ArrowForwardRoundedIcon from '@mui/icons-material/ArrowForwardRounded';
+import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
+import HubRoundedIcon from '@mui/icons-material/HubRounded';
+import ShieldRoundedIcon from '@mui/icons-material/ShieldRounded';
+import LockIcon from '@mui/icons-material/LockOutlined';
 import { register } from '../store/slices/authSlice';
 
-/**
- * Rudimentary client-side password strength score (0-4), for user feedback
- * only. The backend enforces the real rule (>= 6 characters); this just nudges
- * users toward stronger passwords.
- */
 const passwordStrength = (pw) => {
   if (!pw) return 0;
   let score = 0;
@@ -63,7 +60,6 @@ const Register = () => {
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
-  // Shared show/hide adornment reused by both password fields.
   const passwordInputSlot = {
     endAdornment: (
       <InputAdornment position="end">
@@ -84,8 +80,6 @@ const Register = () => {
 
   const validateForm = () => {
     const errors = {};
-
-    // Username: alphanumeric, 3-30 chars (matches backend registerSchema)
     if (!form.username.trim()) {
       errors.username = 'Username is required';
     } else if (form.username.length < 3) {
@@ -96,14 +90,12 @@ const Register = () => {
       errors.username = 'Username must contain only letters and numbers';
     }
 
-    // Password: min 6 chars (matches backend registerSchema)
     if (!form.password) {
       errors.password = 'Password is required';
     } else if (form.password.length < 6) {
       errors.password = 'Password must be at least 6 characters';
     }
 
-    // Confirm password must match
     if (!form.confirmPassword) {
       errors.confirmPassword = 'Please confirm your password';
     } else if (form.confirmPassword !== form.password) {
@@ -125,18 +117,11 @@ const Register = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
-
-    if (!validateForm()) {
-      return;
-    }
+    if (!validateForm()) return;
 
     setLoading(true);
-
     try {
-      // Send only the fields the backend expects (username, password).
-      await dispatch(
-        register({ username: form.username, password: form.password })
-      ).unwrap();
+      await dispatch(register({ username: form.username, password: form.password })).unwrap();
       navigate('/', { replace: true });
     } catch (err) {
       setError(typeof err === 'string' ? err : err.message || 'Registration failed. Please try again.');
@@ -146,38 +131,54 @@ const Register = () => {
   };
 
   return (
-    <Container maxWidth="sm">
-      <Box
-        sx={{
-          minHeight: '100vh',
-          display: 'flex',
-          flexDirection: 'column',
-          justifyContent: 'center',
-          alignItems: 'center',
-        }}
-      >
-        <Paper sx={{ p: 4, width: '100%' }}>
-          <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', mb: 3 }}>
-            <Box
-              sx={{
-                width: 48,
-                height: 48,
-                borderRadius: '50%',
-                bgcolor: 'primary.main',
-                display: 'flex',
-                justifyContent: 'center',
-                alignItems: 'center',
-                mb: 2,
-              }}
-            >
-              <PersonAddIcon sx={{ color: 'white' }} />
+    <Box className="login-page">
+      <Box className="login-shell">
+        <Box className="login-story">
+          <Box className="login-brand">
+            <Box className="login-brand-mark"><LockIcon /></Box>
+            <Typography className="login-brand-name">SentryFL</Typography>
+          </Box>
+
+          <Box className="login-story-copy">
+            <Typography className="login-eyebrow">
+              <span className="login-eyebrow-dot" />
+              Edge client onboarding
+            </Typography>
+            <Typography component="h1" className="login-story-title">
+              Your data stays.
+              <br />
+              <span>Your model learns.</span>
+            </Typography>
+            <Typography className="login-story-description">
+              Spin up isolated federated experiments in seconds and train DP-SGD
+              models strictly on your own infrastructure.
+            </Typography>
+          </Box>
+
+          <Box className="login-feature-list">
+            <Box className="login-feature">
+              <ShieldRoundedIcon />
+              <Box>
+                <Typography className="login-feature-title">Per-client experiment isolation</Typography>
+                <Typography className="login-feature-copy">Only you can view, run, and delete your experiments.</Typography>
+              </Box>
             </Box>
-            <Typography variant="h4" gutterBottom>
-              Create account
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              Join the SentryFL dashboard
-            </Typography>
+            <Box className="login-feature">
+              <HubRoundedIcon />
+              <Box>
+                <Typography className="login-feature-title">Zero raw telemetry upload</Typography>
+                <Typography className="login-feature-copy">Share clipped, noisy weight deltas — optionally hide training stats.</Typography>
+              </Box>
+            </Box>
+          </Box>
+        </Box>
+
+        <Paper component="main" className="login-panel">
+          <Box className="login-panel-header">
+            <Box className="login-panel-icon"><PersonAddIcon /></Box>
+            <Typography className="login-product-label">Client Account Setup</Typography>
+            <Typography component="h2">Create account</Typography>
+            <Typography>Join the SentryFL federated learning workspace.</Typography>
           </Box>
 
           {error && (
@@ -217,14 +218,14 @@ const Register = () => {
             />
 
             {form.password && (
-              <Box sx={{ mt: 0.5, mb: 0.5 }}>
+              <Box sx={{ mt: 0.75, mb: 0.75 }}>
                 <LinearProgress
                   variant="determinate"
                   value={(strength / 4) * 100}
                   color={strengthLevel.color}
                   sx={{ height: 6, borderRadius: 3 }}
                 />
-                <Typography variant="caption" color="text.secondary">
+                <Typography variant="caption" color="text.secondary" sx={{ mt: 0.25, display: 'block' }}>
                   Password strength: {strengthLevel.label}
                 </Typography>
               </Box>
@@ -250,14 +251,20 @@ const Register = () => {
               fullWidth
               variant="contained"
               size="large"
-              sx={{ mt: 3 }}
+              className="login-submit"
+              endIcon={!loading && <ArrowForwardRoundedIcon />}
               disabled={loading}
             >
               {loading ? 'Creating account...' : 'Create account'}
             </Button>
           </form>
 
-          <Typography variant="body2" align="center" sx={{ mt: 3 }}>
+          <Box className="login-trust-row">
+            <CheckCircleRoundedIcon />
+            <Typography>Encrypted session · Workspace protected</Typography>
+          </Box>
+
+          <Typography className="login-register-prompt">
             Already have an account?{' '}
             <Link component={RouterLink} to="/login">
               Sign in
@@ -265,7 +272,7 @@ const Register = () => {
           </Typography>
         </Paper>
       </Box>
-    </Container>
+    </Box>
   );
 };
 

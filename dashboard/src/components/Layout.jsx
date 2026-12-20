@@ -1,12 +1,9 @@
 /**
  * Layout
  *
- * The app shell: a branded sidebar, a translucent top bar, and the routed
- * content area. Crucially, this is where the single app-wide live subscription
- * is mounted (via {@link useLiveExperiments}) so realtime updates flow no matter
- * which page the user is on — and where the always-visible "Active Runs" rail
- * and connection pill live, so the user can always see that something is
- * actually running.
+ * The app shell: a branded command sidebar, a translucent top bar, and the
+ * routed content area. Mounts the single app-wide live subscription via
+ * {@link useLiveExperiments} so realtime updates flow across every route.
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -27,6 +24,8 @@ import {
   ListItemIcon,
   ListItemText,
   Avatar,
+  Chip,
+  LinearProgress,
   Menu,
   MenuItem,
   Stack,
@@ -46,6 +45,7 @@ import RateReviewRoundedIcon from '@mui/icons-material/RateReviewRounded';
 import LogoutIcon from '@mui/icons-material/Logout';
 import AccountIcon from '@mui/icons-material/AccountCircle';
 import NotificationsIcon from '@mui/icons-material/Notifications';
+import ShieldRoundedIcon from '@mui/icons-material/ShieldRounded';
 import NotificationHistory from './NotificationHistory';
 import { ColorModeToggle } from '../theme/ColorModeContext';
 import { ConnectionPill, LiveDot } from './ui';
@@ -54,7 +54,7 @@ import { progressOf, roundsOf, statusMeta } from '../utils/status';
 import { getEffectiveRole } from '../utils/tokenUtils';
 import useLiveExperiments from '../hooks/useLiveExperiments';
 
-const drawerWidth = 264;
+const drawerWidth = 272;
 
 const ADMIN_NAV_ITEMS = [
   { text: 'Global Models', icon: <HubRoundedIcon />, path: '/' },
@@ -91,13 +91,9 @@ const Layout = () => {
   const notificationCount = useSelector((state) => state.notifications.notifications.length);
   const activeExperiments = useSelector(selectActiveExperiments);
 
-  // The experiment being viewed on a detail route (never the "new" form), so
-  // the global socket also subscribes to a run the user is inspecting even if
-  // it has already finished and left the active set.
   const detailMatch = location.pathname.match(/^\/experiments\/([^/]+)$/);
   const focusedId = detailMatch && detailMatch[1] !== 'new' ? detailMatch[1] : null;
 
-  // The one and only realtime subscription for the whole app.
   const { status: liveStatus } = useLiveExperiments(focusedId);
 
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -130,118 +126,203 @@ const Layout = () => {
 
   useEffect(() => {
     if (isAdminView && allExperiments.length === 0) {
-      dispatch(fetchExperiments({ limit: 50 }));
+      dispatch(fetchExperiments({ limit: 100 }));
     }
   }, [dispatch, isAdminView, allExperiments.length]);
 
+  const iconCapsuleSx = (t) => ({
+    border: `1px solid ${t.palette.divider}`,
+    bgcolor: t.sentry?.surfaceSubtle || 'transparent',
+    borderRadius: '10px',
+    width: 36,
+    height: 36,
+    transition: 'all .18s ease',
+    '&:hover': {
+      borderColor: alpha(t.palette.primary.main, 0.45),
+      bgcolor: alpha(t.palette.primary.main, 0.08),
+    },
+  });
+
   const drawerContent = (
     <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-      {/* Brand */}
-      <Toolbar sx={{ px: 2.5, gap: 1.25 }}>
+      {/* Brand header */}
+      <Box sx={{ px: 2.25, py: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
         <Box
-          sx={{
-            width: 34,
-            height: 34,
-            borderRadius: 2,
+          sx={(t) => ({
+            width: 38,
+            height: 38,
+            borderRadius: '12px',
             display: 'grid',
             placeItems: 'center',
-            backgroundImage: (t) => t.sentry?.gradientSoft,
-            bgcolor: (t) =>
-              t.sentry?.gradientSoft ? undefined : alpha(t.palette.primary.main, t.sentry?.isDark ? 0.16 : 0.12),
-            border: (t) => `1px solid ${alpha(t.palette.primary.main, 0.4)}`,
-            boxShadow: (t) => (t.sentry?.isDark ? `0 0 18px -6px ${alpha(t.palette.primary.main, 0.9)}` : 'none'),
-          }}
+            flexShrink: 0,
+            color: '#ffffff',
+            backgroundImage: t.sentry?.gradient,
+            backgroundColor: t.palette.primary.main,
+            boxShadow: t.sentry?.isDark
+              ? `0 0 22px -6px ${alpha(t.palette.primary.main, 0.85)}`
+              : `0 10px 20px -8px ${alpha(t.palette.primary.main, 0.55)}`,
+          })}
         >
-          <LiveDot color="primary" size={10} pulse={liveStatus === 'connected'} />
+          <ShieldRoundedIcon sx={{ fontSize: 21 }} />
         </Box>
-        <Box sx={{ lineHeight: 1 }}>
-          <Typography variant="h6" component="div" sx={{ fontWeight: 800, letterSpacing: '-0.01em' }}>
+        <Box sx={{ minWidth: 0, lineHeight: 1.1 }}>
+          <Typography variant="h6" component="div" sx={{ fontWeight: 800, letterSpacing: '-0.02em', lineHeight: 1.15 }}>
             SentryFL
           </Typography>
-          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'block', mt: 0.15 }}>
             {!currentUser ? 'Federated Learning' : currentUser.role === 'admin' ? 'Admin control plane' : 'Client workspace'}
           </Typography>
         </Box>
-      </Toolbar>
+      </Box>
       <Divider />
 
       {/* Primary navigation */}
-      <List sx={{ px: 1, py: 1.5 }}>
-        {navItems.map((item) => (
-          <ListItem key={item.text} disablePadding sx={{ mb: 0.25 }}>
-            <ListItemButton
-              component={Link}
-              to={item.path}
-              selected={isSelected(item.path)}
-              onClick={isMobile ? handleDrawerToggle : undefined}
-            >
-              <ListItemIcon sx={{ minWidth: 40 }}>{item.icon}</ListItemIcon>
-              <ListItemText primary={item.text} sx={{ '& .MuiListItemText-primary': { fontWeight: 600 } }} />
-              {item.path === '/' && activeExperiments.length > 0 && (
-                <Badge
-                  color="primary"
-                  badgeContent={activeExperiments.length}
-                  sx={{ mr: 1.5, '& .MuiBadge-badge': { position: 'static', transform: 'none' } }}
+      <Box sx={{ px: 2.25, pt: 2.25, pb: 0.5 }}>
+        <Typography variant="overline" color="text.disabled" sx={{ fontSize: '0.65rem', letterSpacing: '0.1em' }}>
+          {isAdminView ? 'Control Plane' : 'Workspace'}
+        </Typography>
+      </Box>
+      <List sx={{ px: 0.5, py: 0.5 }}>
+        {navItems.map((item) => {
+          const selected = isSelected(item.path);
+          return (
+            <ListItem key={item.text} disablePadding sx={{ mb: 0.5 }}>
+              <ListItemButton
+                component={Link}
+                to={item.path}
+                selected={selected}
+                onClick={isMobile ? handleDrawerToggle : undefined}
+                sx={{
+                  py: 1.05,
+                  position: 'relative',
+                  overflow: 'hidden',
+                  ...(selected && {
+                    '&::before': {
+                      content: '""',
+                      position: 'absolute',
+                      left: 0,
+                      top: '20%',
+                      bottom: '20%',
+                      width: 3.5,
+                      borderRadius: '0 4px 4px 0',
+                      bgcolor: 'primary.main',
+                    },
+                  }),
+                }}
+              >
+                <ListItemIcon sx={{ minWidth: 38, '& svg': { fontSize: 20 } }}>{item.icon}</ListItemIcon>
+                <ListItemText
+                  primary={item.text}
+                  sx={{ '& .MuiListItemText-primary': { fontWeight: selected ? 700 : 600, fontSize: '0.88rem' } }}
                 />
-              )}
-            </ListItemButton>
-          </ListItem>
-        ))}
+                {item.path === '/' && activeExperiments.length > 0 && (
+                  <Chip
+                    size="small"
+                    color="primary"
+                    label={activeExperiments.length}
+                    sx={{ height: 20, minWidth: 24, fontSize: '0.7rem', fontWeight: 700, '& .MuiChip-label': { px: 0.75 } }}
+                  />
+                )}
+              </ListItemButton>
+            </ListItem>
+          );
+        })}
       </List>
 
-      {/* Always-visible active-runs rail — shown only to administrators */}
+      {/* Active Runs rail — shown only to administrators */}
       {isAdminView && (
-        <>
-          <Box sx={{ px: 2.5, pb: 1, mt: 'auto' }}>
-            <Divider sx={{ mb: 1.5 }} />
-            <Typography variant="overline" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
-              Active Runs {activeExperiments.length > 0 && `· ${activeExperiments.length}`}
+        <Box sx={{ mt: 'auto', pt: 1 }}>
+          <Divider sx={{ mx: 2, mb: 1.5 }} />
+          <Stack direction="row" sx={{ px: 2.25, pb: 1, alignItems: 'center', justifyContent: 'space-between' }}>
+            <Typography variant="overline" color="text.secondary" sx={{ fontSize: '0.65rem', letterSpacing: '0.1em' }}>
+              Active Runs
             </Typography>
-          </Box>
-          <Box sx={{ px: 1.5, pb: 2, overflowY: 'auto', maxHeight: { md: '38vh' } }}>
+            {activeExperiments.length > 0 && (
+              <Typography variant="caption" fontWeight={700} color="primary.main" sx={{ fontFamily: (t) => t.sentry?.fontMono }}>
+                {activeExperiments.length}
+              </Typography>
+            )}
+          </Stack>
+          <Box sx={{ px: 1.5, pb: 1.5, overflowY: 'auto', maxHeight: { md: '34vh' } }}>
             {activeExperiments.length === 0 ? (
               <Typography variant="caption" color="text.disabled" sx={{ px: 1 }}>
                 No experiments running.
               </Typography>
             ) : (
-              <Stack spacing={0.5}>
+              <Stack spacing={1}>
                 {activeExperiments.map((exp) => {
                   const meta = statusMeta(exp.status);
                   const { current, total } = roundsOf(exp);
+                  const pct = Math.round(progressOf(exp));
                   const dotColor = meta.color === 'default' ? 'primary' : meta.color;
                   return (
-                    <ListItemButton
+                    <Box
                       key={exp.id}
                       onClick={() => {
-                        navigate('/');
+                        navigate(`/?experiment=${exp.id}`);
                         if (isMobile) handleDrawerToggle();
                       }}
-                      sx={{ borderRadius: 2, py: 0.75, alignItems: 'center', gap: 1 }}
+                      sx={(t) => ({
+                        p: 1.25,
+                        borderRadius: '12px',
+                        cursor: 'pointer',
+                        bgcolor: t.sentry?.surfaceSubtle || 'action.hover',
+                        border: `1px solid ${t.palette.divider}`,
+                        transition: 'border-color .18s ease, transform .18s ease',
+                        '&:hover': {
+                          borderColor: alpha(t.palette.primary.main, 0.45),
+                          transform: 'translateY(-1px)',
+                        },
+                      })}
                     >
-                      <LiveDot color={dotColor} size={8} pulse={meta.live} />
-                      <Box sx={{ minWidth: 0, flexGrow: 1 }}>
-                        <Typography variant="body2" noWrap sx={{ fontWeight: 600 }}>
+                      <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 0.75 }}>
+                        <LiveDot color={dotColor} size={7} pulse={meta.live} />
+                        <Typography variant="caption" noWrap sx={{ fontWeight: 700, flexGrow: 1 }}>
                           {exp.name || exp.id}
                         </Typography>
-                        <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
-                          {total ? `${meta.label} · round ${current}/${total}` : meta.label}
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: (t) => t.sentry?.fontMono, fontWeight: 700 }}>
+                          {pct}%
                         </Typography>
-                      </Box>
-                      <Typography
-                        variant="caption"
-                        color="text.secondary"
-                        sx={{ fontVariantNumeric: 'tabular-nums' }}
-                      >
-                        {Math.round(progressOf(exp))}%
+                      </Stack>
+                      <LinearProgress
+                        variant="determinate"
+                        value={Math.min(100, pct)}
+                        color={dotColor}
+                        sx={{ height: 4.5, mb: 0.6 }}
+                      />
+                      <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block', fontSize: '0.68rem' }}>
+                        {total ? `${meta.label} · round ${current}/${total}` : meta.label}
                       </Typography>
-                    </ListItemButton>
+                    </Box>
                   );
                 })}
               </Stack>
             )}
           </Box>
-        </>
+        </Box>
       )}
+
+      {/* Privacy Guarantee Footer Badge */}
+      <Box sx={{ p: 1.5, mt: isAdminView ? 0 : 'auto' }}>
+        <Box
+          sx={(t) => ({
+            p: 1.5,
+            borderRadius: '12px',
+            backgroundImage: t.sentry?.gradientSoft,
+            border: `1px solid ${alpha(t.palette.primary.main, 0.2)}`,
+          })}
+        >
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 0.35 }}>
+            <ShieldRoundedIcon sx={{ fontSize: 15, color: 'primary.main' }} />
+            <Typography variant="caption" fontWeight={800} color="primary.main">
+              DP-FedAvg Protected
+            </Typography>
+          </Stack>
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontSize: '0.7rem', lineHeight: 1.35 }}>
+            {isAdminView ? 'Zero raw client data on server' : 'Training stays strictly local'}
+          </Typography>
+        </Box>
+      </Box>
     </Box>
   );
 
@@ -254,19 +335,19 @@ const Layout = () => {
           ml: { md: `${drawerWidth}px` },
         }}
       >
-        <Toolbar sx={{ gap: 1 }}>
+        <Toolbar sx={{ gap: 1.25, minHeight: { xs: 62, sm: 68 }, px: { xs: 2, md: 3 } }}>
           <IconButton
             color="inherit"
             aria-label="open drawer"
             edge="start"
             onClick={handleDrawerToggle}
-            sx={{ mr: 1, display: { md: 'none' } }}
+            sx={{ mr: 0.5, display: { md: 'none' } }}
           >
             <MenuIcon />
           </IconButton>
 
           <Box sx={{ flexGrow: 1, minWidth: 0 }}>
-            <Typography variant="h6" noWrap sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+            <Typography variant="h6" noWrap sx={{ fontWeight: 800, lineHeight: 1.2, letterSpacing: '-0.02em' }}>
               {pageTitle}
             </Typography>
             <Typography variant="caption" color="text.secondary" noWrap sx={{ display: { xs: 'none', sm: 'block' } }}>
@@ -274,43 +355,69 @@ const Layout = () => {
                 ? 'Edge client workspace · local data stays private'
                 : runningCount > 0
                   ? `${runningCount} experiment${runningCount > 1 ? 's' : ''} training now`
-                  : 'No experiments training'}
+                  : 'All federated services operational'}
             </Typography>
           </Box>
 
           <ConnectionPill status={liveStatus} sx={{ display: { xs: 'none', sm: 'flex' } }} />
-          <ColorModeToggle />
+          <ColorModeToggle sx={iconCapsuleSx} />
 
           <Tooltip title="Notifications">
             <IconButton
               color="inherit"
               onClick={() => setNotificationHistoryOpen(true)}
               aria-label="notification history"
+              sx={iconCapsuleSx}
             >
               <Badge badgeContent={notificationCount} color="error">
-                <NotificationsIcon />
+                <NotificationsIcon sx={{ fontSize: 19 }} />
               </Badge>
             </IconButton>
           </Tooltip>
 
-          {currentUser && (
-            <Typography variant="body2" sx={{ display: { xs: 'none', md: 'block' }, fontWeight: 600 }}>
-              {currentUser.username || currentUser.email}
-            </Typography>
-          )}
-          <IconButton
-            size="large"
-            aria-label="account of current user"
-            aria-controls="menu-appbar"
-            aria-haspopup="true"
-            onClick={handleUserMenuOpen}
-            color="inherit"
-            sx={{ p: 0.5 }}
+          <Divider orientation="vertical" flexItem sx={{ mx: 0.25, my: 2, display: { xs: 'none', sm: 'block' } }} />
+
+          <Stack
+            direction="row"
+            spacing={1}
+            sx={{ alignItems: 'center', pl: 0.5 }}
           >
-            <Avatar sx={{ width: 34, height: 34, bgcolor: 'secondary.main', color: 'secondary.contrastText', fontWeight: 700 }}>
-              {currentUser?.username ? currentUser.username.charAt(0).toUpperCase() : <AccountIcon />}
-            </Avatar>
-          </IconButton>
+            {currentUser && (
+              <Box sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', lineHeight: 1.15 }}>
+                <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.15 }}>
+                  {currentUser.username || currentUser.email}
+                </Typography>
+                <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.68rem', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                  {currentUser.role || 'user'}
+                </Typography>
+              </Box>
+            )}
+            <IconButton
+              size="small"
+              aria-label="account of current user"
+              aria-controls="menu-appbar"
+              aria-haspopup="true"
+              onClick={handleUserMenuOpen}
+              color="inherit"
+              sx={{ p: 0.25 }}
+            >
+              <Avatar
+                sx={(t) => ({
+                  width: 36,
+                  height: 36,
+                  backgroundImage: t.sentry?.gradient,
+                  bgcolor: 'primary.main',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: '0.9rem',
+                  boxShadow: `0 6px 14px -6px ${alpha(t.palette.primary.main, 0.55)}`,
+                })}
+              >
+                {currentUser?.username ? currentUser.username.charAt(0).toUpperCase() : <AccountIcon />}
+              </Avatar>
+            </IconButton>
+          </Stack>
+
           <Menu
             id="menu-appbar"
             anchorEl={anchorEl}
@@ -319,6 +426,7 @@ const Layout = () => {
             transformOrigin={{ vertical: 'top', horizontal: 'right' }}
             open={Boolean(anchorEl)}
             onClose={handleUserMenuClose}
+            slotProps={{ paper: { sx: { mt: 1, minWidth: 200 } } }}
           >
             <MenuItem disabled sx={{ opacity: '1 !important' }}>
               <Box>
@@ -384,8 +492,8 @@ const Layout = () => {
           backgroundColor: 'transparent',
         }}
       >
-        <Toolbar /> {/* spacer for the fixed AppBar */}
-        <Box sx={{ p: { xs: 2, md: 3 } }}>
+        <Toolbar sx={{ minHeight: { xs: 62, sm: 68 } }} />
+        <Box sx={{ p: { xs: 2, sm: 2.5, md: 3.5 }, maxWidth: 1480, mx: 'auto' }}>
           <Outlet />
         </Box>
       </Box>

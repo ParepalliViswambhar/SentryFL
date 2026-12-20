@@ -126,6 +126,7 @@ class ExperimentStatus(BaseModel):
     status: str
     current_round: int
     total_rounds: int
+    created_at: Optional[float] = None
     start_time: Optional[float] = None
     end_time: Optional[float] = None
     error: Optional[str] = None

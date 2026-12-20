@@ -1,6 +1,6 @@
 /* SentryFL global baseline. MUI CssBaseline owns most resets and the body
- * background (theme-driven); this file only covers what must exist before/around
- * React and a couple of shared keyframes for live indicators. */
+ * background (theme-driven); this file covers pre-mount states and shared
+ * motion keyframes for live telemetry indicators and subtle page reveals. */
 
 *,
 *::before,
@@ -16,14 +16,14 @@ body,
 
 body {
   margin: 0;
-  background: #070c17;
+  background: #060b16;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
 :root[data-color-mode="light"] body {
-  background: #f3f5f2;
+  background: #f4f7fb;
   color: #0f172a;
 }
 
@@ -53,5 +53,27 @@ a {
 @keyframes sentryShimmer {
   100% {
     transform: translateX(100%);
+  }
+}
+
+/* Subtle upward fade for routed workspace content. */
+@keyframes sentryFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sentry-page-enter {
+  animation: sentryFadeUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sentry-page-enter {
+    animation: none;
   }
 }

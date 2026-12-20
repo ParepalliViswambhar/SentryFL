@@ -199,6 +199,57 @@ export const fetchFederatedExperiments = createAsyncThunk(
 );
 
 /**
+ * Async thunk to fetch shared aggregated global models usable for prediction & feedback.
+ */
+export const fetchGlobalModels = createAsyncThunk(
+  'experiments/fetchGlobalModels',
+  async (params = {}, { rejectWithValue }) => {
+    try {
+      const response = await apiClient.get('/experiments/global-models', {
+        params: { limit: 100, ...(params && typeof params === 'object' ? params : {}) },
+      });
+      return extractExperimentList(response.data);
+    } catch (error) {
+      return rejectWithValue(error.response?.data || error.message);
+    }
+  }
+);
+
+/**
+ * Start or extend a client finetuning session onto the single Active Global Model.
+ */
+export const startFinetuneSession = createAsyncThunk(
+  'experiments/startFinetuneSession',
+  async ({ experimentId, sessionName, additionalRounds = 3, localEpochs = 5 }, { rejectWithValue }) => {
+    try {
+      const response = await apiClient.post(`/experiments/${experimentId}/finetune-session`, {
+        session_name: sessionName,
+        additional_rounds: additionalRounds,
+        local_epochs: localEpochs,
+      });
+      return normalizeExperiment(response.data);
+    } catch (error) {
+      return rejectWithValue(error.response?.data || error.message);
+    }
+  }
+);
+
+/**
+ * Admin promotes one experiment to be the single Active Global Model for all clients.
+ */
+export const setActiveGlobalModel = createAsyncThunk(
+  'experiments/setActiveGlobalModel',
+  async (experimentId, { rejectWithValue }) => {
+    try {
+      await apiClient.post(`/experiments/${experimentId}/set-active`);
+      return experimentId;
+    } catch (error) {
+      return rejectWithValue(error.response?.data || error.message);
+    }
+  }
+);
+
+/**
  * Async thunk to fetch single experiment by ID
  * 
  * @async
@@ -442,6 +493,63 @@ const experimentsSlice = createSlice({
         state.error = action.payload;
       })
 
+      // Fetch shared aggregated global models (background lookup; keep form submit status independent)
+      .addCase(fetchGlobalModels.pending, (state) => {
+        state.globalModelsLoading = true;
+      })
+      .addCase(fetchGlobalModels.fulfilled, (state, action) => {
+        state.globalModelsLoading = false;
+        state.globalModels = Array.isArray(action.payload) ? action.payload : [];
+      })
+      .addCase(fetchGlobalModels.rejected, (state) => {
+        state.globalModelsLoading = false;
+      })
+
+      // Start finetuning session on Active Global Model
+      .addCase(startFinetuneSession.pending, (state) => {
+        state.status = 'loading';
+        state.error = null;
+      })
+      .addCase(startFinetuneSession.fulfilled, (state, action) => {
+        state.status = 'succeeded';
+        const updated = action.payload;
+        if (updated?.id) {
+          const existingFed = Array.isArray(state.federatedList) ? state.federatedList : [];
+          state.federatedList = [updated, ...existingFed.filter((exp) => exp.id !== updated.id)];
+          if (Array.isArray(state.globalModels)) {
+            state.globalModels = state.globalModels.map((exp) =>
+              exp.id === updated.id ? { ...exp, ...updated } : exp
+            );
+          }
+          const idx = state.list.findIndex((exp) => exp.id === updated.id);
+          if (idx !== -1) state.list[idx] = { ...state.list[idx], ...updated };
+          state.current = updated;
+        }
+      })
+      .addCase(startFinetuneSession.rejected, (state, action) => {
+        state.status = 'failed';
+        state.error = action.payload;
+      })
+
+      // Admin sets single Active Global Model
+      .addCase(setActiveGlobalModel.fulfilled, (state, action) => {
+        const activeId = action.payload;
+        state.list = state.list.map((exp) => ({
+          ...exp,
+          is_active_global: exp.id === activeId,
+        }));
+        if (Array.isArray(state.federatedList)) {
+          state.federatedList = state.federatedList.map((exp) => ({
+            ...exp,
+            is_active_global: exp.id === activeId,
+          }));
+        }
+        if (Array.isArray(state.globalModels)) {
+          const promoted = state.list.find((exp) => exp.id === activeId);
+          if (promoted) state.globalModels = [{ ...promoted, is_active_global: true }];
+        }
+      })
+
       // Fetch single experiment
       .addCase(fetchExperimentById.pending, (state) => {
         state.status = 'loading';
@@ -496,6 +604,12 @@ const experimentsSlice = createSlice({
       .addCase(deleteExperiment.fulfilled, (state, action) => {
         state.status = 'succeeded';
         state.list = state.list.filter(exp => exp.id !== action.payload);
+        if (Array.isArray(state.federatedList)) {
+          state.federatedList = state.federatedList.filter(exp => exp.id !== action.payload);
+        }
+        if (Array.isArray(state.globalModels)) {
+          state.globalModels = state.globalModels.filter(exp => exp.id !== action.payload);
+        }
         if (state.current && state.current.id === action.payload) {
           state.current = null;
         }
@@ -558,6 +672,8 @@ export const {
 // Selectors
 export const selectAllExperiments = (state) => state.experiments.list;
 export const selectFederatedExperiments = (state) => state.experiments.federatedList ?? state.experiments.list;
+export const selectGlobalModels = (state) =>
+  state.experiments.globalModels ?? state.experiments.federatedList ?? state.experiments.list;
 export const selectCurrentExperiment = (state) => state.experiments.current;
 export const selectExperimentsStatus = (state) => state.experiments.status;
 export const selectExperimentsError = (state) => state.experiments.error;

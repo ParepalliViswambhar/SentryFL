@@ -87,8 +87,8 @@ class WindowVAEAnomalyDetector(UnsupervisedAnomalyMixin, nn.Module):
     def compute_unsupervised_loss(self, x: torch.Tensor) -> torch.Tensor:
         x_aligned = self._align_window(x)
         recon, mu, logvar = self.vae(x_aligned)
-        recon_loss = F.mse_loss(recon, x_aligned)
-        kld = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp().clamp_max(20.0))
+        recon_loss = F.smooth_l1_loss(recon, x_aligned, beta=1.0)
+        kld = torch.clamp(-0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp().clamp_max(20.0)), min=0.0, max=10.0)
         return recon_loss + 0.01 * kld
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
